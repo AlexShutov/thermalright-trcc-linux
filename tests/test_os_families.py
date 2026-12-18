@@ -58,7 +58,9 @@ def test_linux_family_uses_its_own_manager(family: LinuxFamily) -> None:
 
 #: The one native package each family can install -- the release's fixed-name
 #: download, never the family's repo: no distro repo carries trcc-linux.
-_NATIVE_PACKAGE = {"dnf": "trcc-linux-latest.noarch.rpm",
+#: dnf names the RPM for the reader's Fedora: the unversioned alias is the
+#: fc44 build, which dnf refuses on Fedora 45 (python(abi) = 3.14).
+_NATIVE_PACKAGE = {"dnf": "trcc-linux-latest.fc$(rpm -E %fedora).noarch.rpm",
                    "apt": "trcc-linux-latest_all.deb",
                    "pacman": "trcc-linux-latest-any.pkg.tar.zst"}
 
@@ -265,6 +267,15 @@ class _Packages(PackageManager):
     def install_argv(self, package: str) -> tuple[str, ...]:
         return ()
 
+    def remove_line(self, package: str) -> str:
+        return ""
+
+    def page(self, package: str) -> str:
+        return ""
+
+    def run(self, steps: tuple[tuple[str, ...], ...]) -> int:
+        return 0
+
 
 def _el(epel: bool) -> LinuxOS:
     from trcc.adapters.system.linux import _EL_FAMILY
@@ -282,8 +293,33 @@ def test_el_without_epel_gets_a_command_that_works() -> None:
     to check themselves.
     """
     hint = _el(epel=False).software_install_hint("7z")
-    assert hint == "sudo dnf install epel-release && sudo dnf install /usr/bin/7z"
+    assert hint == ("sudo dnf install epel-release dnf-plugins-core"
+                    " && sudo dnf config-manager --set-enabled crb"
+                    " && sudo dnf install /usr/bin/7z")
     assert "\n" not in hint, "fix_hint renders on one line"
+
+
+#: Real /etc/os-release heads: RHEL 9 and Rocky 9.
+_RHEL = 'NAME="Red Hat Enterprise Linux"\nID="rhel"\nID_LIKE="fedora"\nVERSION_ID="9.6"\n'
+_ROCKY = 'NAME="Rocky Linux"\nID="rocky"\nID_LIKE="rhel centos fedora"\nVERSION_ID="9.6"\n'
+
+
+def test_epel_comes_with_the_crb_it_needs() -> None:
+    """EPEL's ffmpeg-free would not install on Rocky 9 without CRB ("nothing
+    provides ladspa", measured 2026-11-05).  RHEL has no epel-release in its
+    own repos and names CRB through subscription-manager (EPEL's guide).
+
+    MUTATION CHECK: drop the CRB step -- the Rocky line loses it and fails."""
+    from trcc.adapters.system.linux import _epel_enablement
+
+    assert _epel_enablement(_ROCKY) == (
+        "sudo dnf install epel-release dnf-plugins-core"
+        " && sudo dnf config-manager --set-enabled crb")
+    assert _epel_enablement(_RHEL) == (
+        "sudo subscription-manager repos --enable "
+        "codeready-builder-for-rhel-$(rpm -E %rhel)-$(arch)-rpms"
+        " && sudo dnf install https://dl.fedoraproject.org/pub/epel/"
+        "epel-release-latest-$(rpm -E %rhel).noarch.rpm")
 
 
 def test_el_with_epel_gets_the_plain_command() -> None:
@@ -437,3 +473,82 @@ def test_every_os_puts_the_report_in_the_home_folder(
     ``BasePaths.report_file`` and Linux answers ``~/.trcc/trcc-report.txt``."""
     monkeypatch.setenv("HOME", str(tmp_path))
     assert LinuxPaths().report_file() == tmp_path / "trcc-report.txt"
+
+
+def test_pacman_removes_a_package_alone_and_sends_it_to_its_aur_page() -> None:
+    """Problems from the AUR's renamed package go to its maintainer, not our
+    tracker (his rule, 2026-11-10), and a switch to ours takes theirs off
+    first -- two packages cannot own the same files (#337).
+    MUTATION CHECK: drop ``Pacman.page`` and the default "" answers."""
+    from trcc.adapters.system._packages import Pacman
+
+    assert (Pacman().remove_line("thermalright-trcc-git"),
+            Pacman().page("thermalright-trcc-git")) == (
+        "sudo pacman -R thermalright-trcc-git",
+        "https://aur.archlinux.org/packages/thermalright-trcc-git")
+
+
+def test_a_manager_without_a_collection_gives_no_page() -> None:
+    from trcc.adapters.system._packages import NoPackageManager, Rpm
+
+    assert [(m.remove_line("x"), m.page("x")) for m in (NoPackageManager(), Rpm())] == [
+        ("", ""), ("", "")]
+
+
+# ── #338: Fedora Atomic -- Bazzite, Silverblue -- layers packages ────────────
+
+def test_an_ostree_booted_root_is_fedora_atomic_though_dnf_is_on_path(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bazzite has dnf on PATH and was told ``sudo dnf install`` -- for TRCC's
+    upgrade and every missing tool -- which an image root refuses.
+
+    MUTATION CHECK: drop the ostree check in LinuxOS._detect_family."""
+    import trcc.adapters.system.linux as linux_mod
+
+    monkeypatch.setattr(linux_mod, "_is_ostree_booted", lambda: True)
+    monkeypatch.setattr(linux_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+    assert LinuxOS._detect_family() is linux_mod._ATOMIC_FAMILY
+
+
+@pytest.mark.parametrize("marker, rpm_ostree, booted", [
+    (True, True, True), (True, False, False), (False, True, False)])
+def test_ostree_booted_needs_the_marker_and_rpm_ostree(
+        tmp_path, monkeypatch: pytest.MonkeyPatch, marker: bool,
+        rpm_ostree: bool, booted: bool) -> None:
+    import trcc.adapters.system.linux as linux_mod
+
+    path = tmp_path / "ostree-booted"
+    if marker:
+        path.touch()
+    monkeypatch.setattr(linux_mod.shutil, "which",
+                        lambda name: "/usr/bin/rpm-ostree" if rpm_ostree else None)
+    assert linux_mod._is_ostree_booted(path) is booted
+
+
+def test_fedora_atomic_swaps_its_layered_trcc(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``rpm-ostree install`` of a newer TRCC beside the layered one is not an
+    upgrade; one transaction removes the old and layers the new."""
+    from trcc.adapters.system.linux import _ATOMIC_FAMILY
+
+    os_obj = LinuxOS(_ATOMIC_FAMILY)
+    monkeypatch.setattr(os_obj, "install_method", lambda: "package")
+    assert os_obj.upgrade_hint() == (
+        "rpm-ostree uninstall trcc-linux --install https://github.com/Lexonight1/"
+        "thermalright-trcc-linux/releases/latest/download/"
+        "trcc-linux-latest.fc$(rpm -E %fedora).noarch.rpm && systemctl reboot")
+
+
+def test_fedora_atomic_layers_a_missing_tool_and_offers_no_ffmpeg_swap() -> None:
+    """MUTATION CHECK: give _ATOMIC_FAMILY Fedora's full_ffmpeg_steps -> the
+    App would RUN ``sudo dnf swap`` on an image root."""
+    from trcc.adapters.system._packages import RpmOstree
+    from trcc.adapters.system.linux import _ATOMIC_FAMILY
+
+    os_obj = LinuxOS(_ATOMIC_FAMILY)
+    assert os_obj.software_install_hint("7z") == (
+        "rpm-ostree install /usr/bin/7z && systemctl reboot")
+    assert os_obj.full_ffmpeg_hint() == ""
+    assert os_obj.install_full_ffmpeg() == 1
+    packages = os_obj.packages()
+    assert type(packages) is RpmOstree
+    assert packages.install_argv("ffmpeg") == ("rpm-ostree", "install", "ffmpeg")

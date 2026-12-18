@@ -270,7 +270,7 @@ def _live_app(fake_platform: FakePlatform, pm: int,
 
     app = App(fake_platform, renderer=_CliRenderer())
     _attach_and_connect(app, fake_platform, pm=pm)
-    app.add_led_source("probe", source)
+    app.module_services.feeds.add_led_source("probe", source)
     app.dispatch(SetLedBrightness(key=_LED_KEY, percent=100))
     return app
 
@@ -328,14 +328,14 @@ def test_a_module_gives_live_colours_through_lights_and_takes_them_back(
 
     app = App(fake_platform)
     source = _Live(lambda i: (4, 5, 6))
-    scope = ModuleScope(app, ModuleManifest(key="rgb", title="RGB", summary="s",
+    scope = ModuleScope(app.module_services, ModuleManifest(key="rgb", title="RGB", summary="s",
                                             capabilities=("lights",)))
     scope.lights.add_source(source)
-    shown = app.live_led_colors(_LED_KEY, 2)
+    shown = app.feeds.live_led_colors(_LED_KEY, 2)
 
     scope.release(end_sources=False)
 
-    assert (shown, app.live_led_colors(_LED_KEY, 2), source.closed) == (
+    assert (shown, app.feeds.live_led_colors(_LED_KEY, 2), source.closed) == (
         [(4, 5, 6)] * 2, None, 1)
 
 
@@ -345,7 +345,7 @@ def test_lights_is_refused_to_a_module_that_did_not_declare_it(
     from trcc.core.models import ModuleManifest
     from trcc.services.modules import ModuleScope
 
-    scope = ModuleScope(App(fake_platform), ModuleManifest(
+    scope = ModuleScope(App(fake_platform).module_services, ModuleManifest(
         key="x", title="X", summary="s", capabilities=("events",)))
 
     with pytest.raises(ModuleUnavailable):
@@ -388,7 +388,7 @@ def test_the_query_names_each_connected_coolers_port_and_leds(
     app = App(fake_platform, renderer=_CliRenderer())
     _attach_and_connect(app, fake_platform, pm=1)
     lights = rgb_module(app).lights
-    lights.watch(app.led_coolers())
+    lights.watch(app.module_services.feeds.led_coolers())
     try:
         result = app.dispatch(OpenRgbPorts())
     finally:
@@ -398,3 +398,17 @@ def test_the_query_names_each_connected_coolers_port_and_leds(
     assert (result.ok, cooler.key, cooler.led_count, cooler.error) == (
         True, _LED_KEY, 30, "")
     assert cooler.port > 0
+
+
+def test_the_port_is_read_once_at_bind_never_from_a_closing_socket() -> None:
+    """``port`` asked the socket each time, and a ``close`` on another thread
+    could clear and close it between the check and the ask -- EBADF on the
+    receive thread (ci_local, 2026-11-10).  It is kept from the bind now, so
+    it stays the OS's pick after a close.  MUTATION CHECK: read
+    ``getsockname`` in ``port`` again and, closed, it answers the asked 0."""
+    from trcc.modules.rgb.adapters.ddp import DdpPort
+
+    listener = DdpPort(0)
+    bound = listener.port
+    listener.close()
+    assert bound != 0 and listener.port == bound

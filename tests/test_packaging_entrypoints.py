@@ -365,6 +365,21 @@ def test_the_nix_flake_carries_every_linux_dependency() -> None:
     assert linux - listed == set(), f"missing from flake.nix: {sorted(linux - listed)}"
 
 
+def test_the_nix_flake_hands_turbojpeg_its_library_path() -> None:
+    """find_library answers None on NixOS (no ldconfig, gcc or ld -- measured
+    in a nixos-25.11 container, LD_LIBRARY_PATH or not), so the flake rewrites
+    the adapter's LIBRARY line to the store path.  The line it replaces must
+    exist word for word, or NixOS builds fail -- caught here, not there."""
+    flake = (_ROOT / "flake.nix").read_text(encoding="utf-8")
+    source = (_ROOT / "src/trcc/adapters/render/turbojpeg.py").read_text(encoding="utf-8")
+    replaced = flake.split("--replace-fail '", 1)[1].split("'", 1)[0]
+
+    assert "substituteInPlace src/trcc/adapters/render/turbojpeg.py" in flake
+    assert replaced == "LIBRARY: str | None = None"
+    assert f"\n{replaced}\n" in source
+    assert "${pkgs.lib.getLib pkgs.libjpeg_turbo}/lib/libturbojpeg.so.0" in flake
+
+
 # ── Packages that install, measured in containers (2026-10-09, v9.10.8) ──
 
 def _step(name: str) -> str:
@@ -479,3 +494,82 @@ def test_every_runtime_asset_is_in_the_wheel() -> None:
                     for v in patterns))
     assert left_out == []
 
+
+
+def test_every_package_installs_ffmpeg() -> None:
+    """Every video theme, cloud video and the trimmer run ffmpeg, and it was
+    only ever suggested: a deb/rpm ``Recommends`` (skipped by
+    ``--no-install-recommends``) and an Arch ``optdepend`` (never installed
+    unless asked).  The rpm's was a package stock Fedora does not have, so
+    dnf skipped it there every time -- by PATH, ``/usr/bin/ffmpeg`` is
+    Fedora's own ffmpeg-free (2026-11-05).  Windows, macOS and Nix ship it.
+
+    MUTATION CHECK: put any one back as a suggestion -> fails naming it."""
+    deb_depends = {
+        name: re.search(r"^\s*Depends:([^\n]*)", _step(name), re.M)
+        for name in ("Build DEB (Ubuntu/Debian)",
+                     "Build DEB legacy (Ubuntu 22.04 / 24.04, Debian 12)")}
+    rpm = _step("Build RPM (Fedora)")
+
+    assert {name: bool(m and re.search(r"(^|[ ,])ffmpeg(,|$)", m.group(1).strip()))
+            for name, m in deb_depends.items()} == dict.fromkeys(deb_depends, True)
+    assert re.search(r"^\s*Requires:\s+/usr/bin/ffmpeg\s*$", rpm, re.M)
+    assert "ffmpeg" in _arch_depends()
+
+
+def test_the_arch_package_takes_over_from_the_aur_renames() -> None:
+    """The AUR's ``thermalright-trcc`` / ``-git`` are our PKGBUILD under
+    another name, owning the same /usr/bin/trcc: without these lines a
+    ``pacman -U`` of ours stops on conflicting files (#337).  With them pacman
+    offers to remove theirs -- measured with real pacman in an archlinux
+    container, 2026-11-10 -- and a dependency on their name stays satisfied.
+    MUTATION CHECK: drop a ``conflict =`` line and this fails."""
+    text = _RELEASE_YML.read_text()
+    start = text.index('cat > "$PKG/.PKGINFO" << INFO')
+    block = text[start:text.index("          INFO", start)]
+    assert set(re.findall(r"^\s*conflict = (\S+)", block, re.M)) == {
+        "thermalright-trcc", "thermalright-trcc-git"}
+    assert re.findall(r"^\s*provides = (\S+)", block, re.M) == [
+        "thermalright-trcc=${VER}"]
+
+
+def test_every_linux_package_brings_libturbojpeg() -> None:
+    """JPEG panel frames keep full colour (4:4:4) only through libturbojpeg
+    (adapters/render/turbojpeg.py, #336); without it they fall back to Qt's
+    writer, 4:2:0 below quality 91.  Names measured 2026-11-11: Ubuntu 22.04 and
+    24.04 have only libturbojpeg; Ubuntu 26.04 (CI's ubuntu-latest) and Debian 13
+    only libturbojpeg0; Fedora turbojpeg;
+    Arch ships it inside libjpeg-turbo.  MUTATION CHECK: drop it from one
+    package and this fails."""
+    text = _RELEASE_YML.read_text()
+    debs = re.findall(r"^\s*Depends: python3 \(>= 3\.9\).*$", text, re.M)
+    assert len(debs) == 2 and all(
+        line.rstrip().endswith("libturbojpeg0 | libturbojpeg") for line in debs), debs
+    assert re.search(r"^\s*Requires:\s+turbojpeg$", text, re.M)
+    assert "libjpeg-turbo" in _arch_depends()
+
+
+@pytest.mark.parametrize("workflow", ["windows.yml", "macos.yml"])
+def test_the_installers_ship_libturbojpeg_and_prove_it_loads(workflow: str) -> None:
+    """The Windows and macOS installers carry libturbojpeg in PyInstaller's
+    bundle folder, where turbojpeg._library() looks, with its licence --
+    and each build fails unless the FROZEN app's doctor says 4:4:4, so a
+    copy that is shipped but never loaded cannot pass.  Both downloads are
+    pinned by SHA-256 (macOS since it stopped taking Homebrew's copy, which
+    passes the path in as $TURBOJPEG_DYLIB -- hence the case-blind match).
+    MUTATION CHECK: drop the --add-binary, the smoke or the hash and this
+    fails."""
+    text = (_ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8")
+
+    assert re.search(r'--add-binary "[^"]*turbojpeg[^"]*[:;]\."', text, re.I), \
+        "no --add-binary for libturbojpeg into the bundle folder"
+    assert "LICENSE.md" in text and "licenses/libjpeg-turbo" in text
+    assert "system doctor" in text
+    assert "keep full colour \\(4:4:4\\)" in text
+    if workflow == "windows.yml":
+        assert "1F05BC3ED1585E6B12A8B0C24C8C5F07B1F6D90D01B4B709B331BEDC9D6E5838" in text
+        assert "libjpeg-turbo 3.2.1 hash mismatch" in text
+    else:
+        assert re.search(r"libjpeg-turbo-3\.2\.1\.dmg ljt\.dmg \\\n\s+"
+                         r"10cf9233f771089166da8f0d6cd014294ebae93e1212ef033fbc548dc622ce74",
+                         text), "the macOS libjpeg-turbo download is not pinned"

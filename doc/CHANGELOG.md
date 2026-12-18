@@ -1,5 +1,314 @@
 # Changelog
 
+## v9.12.9
+
+### Fixed
+
+- **Windows and macOS: videos play again.** Since 9.12.3 the Windows and
+  macOS apps refused every video that was not already cut to the panel:
+  "will not play: ffprobe could not read its size -- is it a video, and is
+  ffprobe installed?". The installers shipped ffmpeg but not ffprobe, which
+  reads a video's size. Both now ship it, and each build fails unless the
+  bundled ffprobe runs.
+- **An Intel Mac installer again.** 9.12.8 had only the Apple Silicon one:
+  Homebrew no longer builds for Intel Macs, and the Intel build ran out of
+  time. The macOS installers now take 7-Zip, ffmpeg, ffprobe and
+  libjpeg-turbo from their makers' own releases, each pinned by SHA-256,
+  instead of Homebrew -- and the Intel Mac app no longer carries a second,
+  unused copy of libturbojpeg.
+
+The Windows and macOS installers are about 30-50 MB larger, almost all of
+it ffprobe.
+
+## v9.12.8
+
+### Added
+
+- **LED Bars, a new audio visual** -- Sifrik's LED equaliser (#328): stacked
+  cells lit from the bottom, with a dimmer peak cap that hangs where the band
+  reached. Sliders for bars, cell height, spacing, unlit cells, tint and
+  colour. Its frame is transparent: placed in a theme with Module Picture, the
+  bars light up over the theme's own artwork.
+
+### Fixed
+
+- **The tray says "TRCC Linux", not `__main__.py`** (#349). KDE, and other
+  desktops whose tray reads the app's name, showed the script's file name.
+- **Module Picture fills the panel.** Placed from the gui with no size, a
+  module's picture took a third of the panel -- a small strip on a tall
+  panel. It now takes the rest of the panel from where it is placed, and a
+  resize redraws it at the new size instead of stretching the old one.
+- **A module picture over a video theme keeps the video around it.** The
+  panel went black outside the picture.
+- **`trcc doctor` says when the REST API's libraries cannot load** (#348).
+  When pydantic and pydantic-core did not match, `trcc serve` died on a
+  traceback while the doctor reported nothing wrong. The doctor has a new
+  `api-stack` check, and `trcc serve` / `trcc api` now print the cause and
+  "Run `trcc doctor`" instead of a traceback.
+
+## v9.12.7
+
+### Fixed
+
+- **Windows and macOS: `trcc doctor` no longer says pyusb is missing.**
+  Since 9.12.5 the Windows and macOS apps reported "pyusb not installed --
+  HID, bulk, LY and LED devices cannot be opened" and "no sounddevice",
+  while both were there and working -- the same report's scan found the
+  panel through pyusb. The doctor read package metadata, which the bundled apps do
+  not carry; it now looks for the module itself. A `trcc report` from
+  Windows or macOS shows the real USB backend again.
+
+## v9.12.6
+
+### Fixed
+
+- **macOS: the app needs macOS 15, not 26.** Read from their bytes, the
+  9.12.5 DMGs carried binaries asking for macOS 26 -- Qt's Python bindings
+  and the bundled Homebrew libraries -- so a Mac on 15 could refuse them.
+  Every binary in both DMGs now declares macOS 15.0 or older, and the build
+  fails if one ever asks for more. It has not yet been run on a real
+  macOS 15 -- please tell us either way.
+- **A failed device scan says why.** Without libusb, the window opened
+  with "No devices found" and nothing else. The gui now opens with "TRCC
+  could not look for devices: libusb-1.0 is not installed...", the qtgui
+  status panel and `trcc device issues` say the same, and the API's
+  `/devices/issues` carries it as `scan_error`.
+- **The doctor's install lines name a real package on every system.**
+  openSUSE, Void and Alpine got a generic sentence for libusb, hidapi and
+  dbus-python/PyGObject; they now get their own package names. Off Linux
+  the libusb line read "Install libusb and ensure it is on PATH" -- macOS
+  now says `brew install libusb`, OpenBSD and NetBSD `pkg_add libusb1`,
+  FreeBSD that it is part of the base system, Windows to reinstall.
+- **The legacy .deb depends on the libraries Qt's window needs**, so a
+  minimal Ubuntu 22.04/24.04 desktop opens the window instead of failing.
+- **install.sh** no longer warns "not on your PATH" about a `trcc` your
+  shell finds -- it was checking root's PATH, not yours.
+
+### Install guide
+
+Every pip route installs the libraries Qt's window needs (checked in a
+container per route: "every library found" on all 13). The FreeBSD line
+named packages FreeBSD no longer has (`py311-*`, `libusb`) and now names
+`py312-*`. The Fedora Atomic venv links `trcc` onto your PATH, so there is
+no `source activate` step.
+
+## v9.12.5
+
+### Added
+
+- **`trcc doctor` names every dependency and its version** -- ffmpeg, 7-Zip,
+  PySide6 and Qt, nvidia-ml-py -- and checks five things it never looked
+  at: libusb (through pyusb), hidapi, dbus-python + PyGObject (what brings
+  the panel back after sleep), the screencast's sound library, and what the
+  audio visuals hear the music with. Each comes with an install line --
+  the package names for Debian/Ubuntu, Fedora and Arch. `trcc report`
+  carries the same lines.
+- **`trcc report` keeps how each device was reached** -- which transport
+  opened, which path the App took, what the handshake said -- under
+  "## Connect (from log)", so two panels that answer the same can be told
+  apart from a report (#343).
+
+### Fixed
+
+- **A pipx or venv install brings the panel back after sleep and captures
+  Wayland screens.** It finds the distro's dbus-python and PyGObject by
+  itself, so a plain `pipx install trcc-linux` is enough; no
+  `--system-site-packages` (which, on Debian and Ubuntu, could leave TRCC
+  without a window).
+- **No libusb no longer stops TRCC from starting.** Without libusb-1.0
+  every command failed at startup, `trcc doctor` included -- the one meant
+  to name the missing package. The app now stays up and the doctor names
+  the package to install. The GUI does not yet say why it finds no device.
+- **The doctor notices a PySide6 that cannot open a window.** It checked
+  only that PySide6 imported; on a distro that splits PySide6 into pieces
+  (Debian, Ubuntu, Void), or with a system library missing, it said OK while
+  the GUI could not start. It now imports the Qt parts TRCC uses and names
+  the one that fails.
+- **install.sh**: with only part of a distro PySide6 installed, it now
+  installs TRCC into its own environment instead of leaving it without a
+  window; and an install into that environment puts `trcc` on your PATH, so
+  `source ~/trcc-env/bin/activate` is no longer a step.
+- **Install guide**, each route run in a container: Alpine needs
+  `--system-site-packages` again (PyPI has no PySide6 for musl); Void's
+  GStreamer package is `gst1-python3`, and Void musl is marked unsupported;
+  Fedora 45 gets the tools to build hidapi, which has no wheel for Python
+  3.15 yet; ChromeOS and Raspberry Pi no longer ask for `python3-pyside6`,
+  which Debian 12 does not have, and gain `libegl1`; Asahi and Gentoo get
+  the packages that bring the panel back after sleep.
+
+## v9.12.4
+
+### Fixed
+
+- **Trofeo Vision 6.86" (1280x480, firmware 4.07) shows its picture the right
+  way round again.** 9.12.3 sent every one of these panels its frame turned
+  90°, so it came out rotated and stretched at every rotation setting. That
+  turn was meant for one panel that stays blank (#343), but nothing the panel
+  reports tells it apart from the others, so it reached all of them. It is
+  removed: these panels get exactly the frame 9.12.2 sent (#346). #343 stays
+  open; its cause is something else.
+
+## v9.12.3
+
+### Added
+
+- **Windows: memory-module and GPU hot-spot temperatures.** With HWiNFO
+  running (Shared Memory Support on), each memory module is listed ("DIMM 1",
+  "DIMM 3") from its SPD hub, Memory → TEMP shows the hotter one, and the GPU
+  gets its Hot Spot and Memory Junction temperatures. These were Linux-only
+  until now. Per-core CPU temperatures on Windows are still to come (#344).
+- **`trcc theme create` and the API's create-theme take the same inputs** --
+  a picture or a video, a mask, an overlay file, `--metric` shorthands -- and
+  both can save the result under a name. A video becomes a theme of its own,
+  as a picture already did.
+
+### Fixed
+
+- **Trofeo Vision 360 (1280x480, firmware 4.07) shows a picture again.**
+  Since 9.10 it connected, took every frame and stayed blank: it needs its
+  frame sent turned 90°, as TRCC did up to 9.9.8. Other panels on the same
+  firmware are unchanged (#343, #267).
+- **Releasing a unit another program drives.** `trcc device disconnect` and
+  `POST /devices/{key}/disconnect` now let go of a unit TRCC sees but could
+  not attach -- it stops retrying, remembers the release, and sends that
+  panel nothing. It used to answer "Not attached" (#317).
+- **The API's `/docs` page can send your token.** With `trcc api --token`,
+  every call made from `/docs` failed as unauthorised; it now has an
+  Authorize button. `sleep`'s help also says what wakes the panel:
+  `restore-theme` (#334).
+- **A picture, video or mask that will not decode is refused** instead of
+  being saved -- one that slipped through left the panel failing to render,
+  across restarts.
+- **create-theme files a mask in the mask library**, where every GUI's mask
+  browser finds it, and **files an upload under its own name**, so the same
+  picture uploaded again no longer leaves another copy behind.
+- **A colour must have three channels**, and **a device key must name a real
+  product**: both were accepted, and some commands saved them or failed with
+  an error instead of a clear answer.
+- **The API's `GET /` lists every route the app serves** -- it listed a
+  hand-written 28 of 167.
+
+## v9.12.2
+
+### Added
+
+- **Full-colour JPEG frames.** JPEG panels now get every frame at full colour
+  resolution (4:4:4) through libjpeg-turbo, where Qt's encoder dropped to
+  4:2:0 whenever a busy frame had to shrink, and saturated edges fringed on
+  the panel. It costs less, too: on a 1920x462 panel a busy frame takes about
+  half the CPU work it did. Every package pulls in libjpeg-turbo, the Windows
+  and macOS installers bundle it, and `trcc report` says which encoder your
+  panels get. Found, measured and tested by Alex Shutov (#336).
+- **The Box can fill the panel, sit over the metrics, and show through.** On
+  the Visualizer page: "Full panel", and "Over the metrics" to draw a module
+  on top of a theme's readings. A module frame with transparency lets the
+  theme show where it is clear. `trcc display set-inset --size full
+  --over-metrics` and the API do the same. Asked for, with a working fork, by
+  Alex Shutov (#335).
+- **A theme can place a module's picture.** A new overlay element draws what
+  a module draws -- an Audio Visualizer, say -- in a box where the theme puts
+  it, under the metrics. Add it as "Module Picture" in the gui, as "module" in
+  qtgui, or with `trcc display place-module`; it saves with the theme (#328).
+- **Fedora Atomic is recognised** -- Bazzite, Silverblue, Kinoite, Bluefin,
+  Aurora. Upgrade and install advice now uses `rpm-ostree` instead of
+  `sudo dnf`, which an image-based system refuses, and TRCC no longer offers
+  an ffmpeg swap it cannot make there (#338).
+
+### Fixed
+
+- **Windows: the CPU temperature no longer blinks off.** When another
+  monitoring program held the PCI bus for a moment, the reading disappeared
+  for a tick. TRCC now keeps showing the last reading, as LibreHardwareMonitor
+  does, for as long as the bus is busy. Board temperatures and fans read from
+  the motherboard chip had the same blink and are fixed too (#340).
+- **Windows: the CPU clock shows the speed the CPU runs at**, not its fixed
+  base clock (a Ryzen 7 5800X3D read 3401 MHz at any load). It now comes from
+  the counters Task Manager uses (#339).
+- **Bazzite and other Fedora Atomic systems: system updates.** A TRCC
+  installed with `rpm-ostree` is built for one Fedora's Python, so it stops
+  the system update when your system moves to the next Fedora. The install
+  guide now says what to do: remove TRCC, update, and install it again
+  (#338).
+- **The Audio Visualizer gallery stops asking for tiles it cannot get.** With
+  the Visualizer off, the gallery asked the App for the same tile over and
+  over in the background; it now asks once and says why. A closed window no
+  longer keeps tiles coming.
+- **Windows: a busy board bus no longer makes TRCC's service find the fan chip
+  again on every tick.**
+
+### Changed
+
+- **The Windows installer is built with Inno Setup 7.**
+
+## v9.12.1
+
+### Added
+
+- **hudgui, a new window: the gui redesigned as a HUD.** Start it with
+  `trcc hud`. A thin bar with Devices, Sensors, Modules, Control Center and
+  About; each drops a panel down over a live preview of your LCD. Devices has
+  the gui's theme tabs, the Settings panel and every module's page. In all 38
+  languages.
+- **Off, Background or Box: choose where the Audio Visualizer plays.** On the
+  Visualizer page, the same in every window: off, filling the panel, or in a
+  box in a corner of the panel, over a theme that keeps playing. Pick the
+  corner and the size. `trcc display set-inset` / `clear-inset` and the API
+  do the same.
+- **One Audio Visualizer page in every window.** The gui, qtgui and hudgui
+  show the same page; a Play the panel refuses now says why on the page.
+- **A module can add its own readings**, shown and picked like any sensor's.
+- **`trcc doctor` names the package that installed TRCC.** A third-party
+  package, such as the AUR's `thermalright-trcc` (our package under another
+  name), is flagged with its maintainer's page and how to switch to ours.
+- **Arch: TRCC's own package replaces the AUR's in one step.**
+  `sudo pacman -U` of `trcc-linux` offers to remove `thermalright-trcc` /
+  `thermalright-trcc-git` instead of stopping on conflicting files.
+- **OpenRGB drives a cooler automatically**, and the RGB page says where
+  OpenRGB finds each one.
+- **Setup offers the ffmpeg that plays Apple video** on Fedora (RPM Fusion),
+  openSUSE and RHEL, and the trimmer and web streams say why one will not play.
+- **One door for every Command:** `trcc dispatch` and `POST /dispatch`.
+
+### Changed
+
+- **The Settings panel keeps everything in the panel.** The font is a
+  dropdown where its name is, not a separate window, and every coordinate box
+  says what it is (X, Y, W, H). The Background panel's Box button is gone: the
+  box is chosen on the Visualizer page.
+- **Every package installs ffmpeg** -- video themes, cloud videos and the
+  trimmer need it.
+- **One RPM per Fedora release**, built from the released wheel.
+- **The RGB memory rule belongs to the RGB module**; core setup and the
+  packages no longer install it.
+
+### Fixed
+
+- **A device key typed in capitals is the same device** (#334). From the API
+  or the CLI, `87AD:70DB` used to open the panel a second time and drop it.
+- **An API token pasted into a URL is never written to the log**, and so never
+  into a posted `trcc report`.
+- **Two windows starting at the same moment** (two autostart entries) leave
+  one running, without an error in the log.
+- **Quitting while the Visualizer's previews were still drawing could crash**
+  (Windows, and any `TRCC_DAEMON=0` run). A quit now waits for them.
+- **Screencast:** a cast you started comes back with the panel; turning it
+  off gives the panel back to the theme instead of a blank screen; it no
+  longer paints over a picture another window sent; letting a panel go
+  releases the microphone and capture.
+- **The panel's background survives a restart**, and Stop gives the panel
+  back to the theme.
+- **`trcc system setup` writes nothing under `/usr` on a package install**
+  (#333), and a redirected `trcc report` says it is not the report.
+- **A theme saved with a media player reloads with it**; a saved theme keeps
+  each element's font and size.
+- **A slideshow ends** when a visual or another window's source takes the
+  panel.
+- **The preview fills the bezel's screen** -- no black band, nothing cut --
+  and shows the Dynamic Island over casts, streams and module pictures.
+- **A temperature element switches °C | °F again**, and a clock 12H | 24H.
+- **Autostart and the user service run this install**, never another `trcc`
+  on your PATH, and the service no longer restarts in a loop.
+
 ## v9.12.0
 
 ### Added

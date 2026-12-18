@@ -63,7 +63,7 @@ def _switch(app: App, on: bool) -> None:
 
 def _choice(app: App) -> tuple[str | None, dict[str, Any]]:
     s = app.settings.for_device(_KEY)
-    return s.module_source, s.module_settings.get("visualizer", {})
+    return s.chosen_module, s.module_settings.get("visualizer", {})
 
 
 def test_it_is_a_built_in_module_on_by_default(app: App) -> None:
@@ -126,7 +126,7 @@ def test_a_visual_theme_waits_for_it_and_says_so(app: App, tmp_path: Path) -> No
     """Loaded while it is off: the theme shows (mask and readings), the
     load says what it needs, and switching it on plays the THEME's visual --
     not the panel's earlier choice.  MUTATION CHECK: drop the pending branch
-    in App.resume_background and the earlier choice plays instead."""
+    in PanelDrawing.resume_background and the earlier choice plays instead."""
     assert app.dispatch(LoadTheme(key=_KEY, path=_theme(tmp_path, "Start"))).ok
     app.dispatch(PlayVisual(key=_KEY, visual="trcc-pipes", settings={"growth": 2.0}))
     saved = app.dispatch(SaveTheme(key=_KEY, name="Viz"))
@@ -157,7 +157,8 @@ def test_the_snapshot_names_the_module_drawing(app: App) -> None:
 
 def _scope(**fields: Any) -> ModuleScope:
     manifest = ModuleManifest(key="viz", title="Viz", summary="s", **fields)
-    return ModuleScope(cast("ModuleServices", object()), manifest)
+    unused: Any = object()           # these tests never reach the App's side
+    return ModuleScope(ModuleServices(unused, unused, unused), manifest)
 
 
 def test_a_host_offers_only_what_the_manifest_declares() -> None:
@@ -195,10 +196,10 @@ def test_a_settings_file_from_before_keeps_every_panel_playing(tmp_path: Path) -
     s = Settings(FakePaths(tmp_path))
 
     playing = s.for_device(_KEY)
-    assert (playing.module_source, playing.module_settings) == ("visualizer", {
+    assert (playing.chosen_module, playing.module_settings) == ("visualizer", {
         "visualizer": {"visual": "milkdrop", "preset": "a/b.milk",
                        "settings": {"x": 1.0}}})
-    assert s.for_device("87ad:70db").module_source is None
+    assert s.for_device("87ad:70db").chosen_module is None
     assert s.module_settings("visualizer") == {
         "center": "/pictures/bob.png", "center_shown": False, "center_fire": 0.4}
 
@@ -459,12 +460,10 @@ def test_a_media_player_started_while_a_visual_waits_is_what_a_restore_resumes(
     user's player never came back."""
     import trcc.core.toolchain as toolchain
     from trcc.core.commands import RestoreDeviceState, SetMediaPlayer
-    from trcc.services.media import MediaService
 
-    from ..test_media_stream import _URL
-    from ..test_media_stream import _FakeReader as _FakeStream
+    from ..test_media_stream import _URL, fake_web_streams
 
-    monkeypatch.setattr(MediaService, "stream_reader", _FakeStream)
+    fake_web_streams(monkeypatch)
     monkeypatch.setattr(toolchain, "present", lambda tool: True)
     _waiting_visual_theme(app, tmp_path)         # the module stays off
     assert app.dispatch(SetMediaPlayer(key=_KEY, uri=_URL)).ok
@@ -473,5 +472,142 @@ def test_a_media_player_started_while_a_visual_waits_is_what_a_restore_resumes(
     assert app.dispatch(RestoreDeviceState(key=_KEY)).ok
 
     s = app.settings.for_device(_KEY)
-    assert (s.display_source, s.media_player_uri) == (PanelSource.MEDIA, _URL)
+    assert (s.display_source, s.chosen_media) == (PanelSource.MEDIA, _URL)
     assert app.media.live_kind(_KEY) is PanelSource.MEDIA
+
+
+def test_off_background_and_box_put_the_visual_where_he_picks(
+        qtbot: Any, app: App) -> None:
+    """Where the visual plays is one of three -- his words, 2026-11-10: "box
+    or background or off" -- lit where the App says, whichever UI set it.
+    Box puts it in a corner over the theme (a new corner moves it); Off ends
+    it, box or background, and the theme shows as it was -- nothing takes
+    over; Background fills the panel, out of its box, or with the panel's
+    last visual when none draws.  MUTATION CHECK (``Placement``): Off plays
+    the visual again (what he saw) and the background is taken; Background
+    ignores the saved visual and asks for a pick; drop ``_where.ask`` from
+    ``VisualsPage.on_settings_changed`` and another UI's box is never lit."""
+    from trcc.core.commands import LcdSnapshot, SetInset
+    from trcc.modules.visualizer.ui.presentation.visual_gallery import VisualItem
+    from trcc.ui.gui.trcc_app import TRCCApp
+
+    window = TRCCApp(app=app)
+    qtbot.addWidget(window)
+    window.replay_initial_devices()
+    window._activate_device(_KEY)
+    page: Any = window._module_pages["visualizer"]
+    page.refresh()
+    row = page._placement
+
+    def box() -> tuple[str, str, str]:
+        snap = app.dispatch(LcdSnapshot(key=_KEY))
+        return snap.inset_module, snap.inset_corner, snap.inset_size
+
+    def pick(where: str) -> None:
+        next(b for b in row.buttons.buttons()
+             if b.property("visualizer_where") == where).click()
+
+    page._on_play(VisualItem(visual="trcc-pipes", preset="", name="Pipes"))
+    qtbot.waitUntil(lambda: row.where() == "background", timeout=5000)
+    assert not row.box_corner.isEnabled()              # nothing to place
+    pick("box")
+    assert box() == ("visualizer", "bottom-right", "medium")
+    row.box_corner.setCurrentIndex(row.box_corner.findData("top-left"))
+    row.box_corner.activated.emit(row.box_corner.currentIndex())
+    assert box() == ("visualizer", "top-left", "medium")
+    pick("off")                                        # from the box
+    assert (box()[0], _choice(app)[0]) == ("", None)   # the theme, nothing taken
+    qtbot.waitUntil(lambda: row.where() == "off", timeout=5000)
+    pick("background")                                 # its last visual, back
+    assert (_choice(app)[0], box()[0]) == ("visualizer", "")
+    pick("box")
+    pick("background")                                 # out of the box
+    assert (_choice(app)[0], box()[0]) == ("visualizer", "")
+    pick("off")                                        # from the background
+    assert (_choice(app)[0], box()[0]) == (None, "")
+    app.dispatch(SetInset(key=_KEY, module="visualizer", corner="bottom-left",
+                          size="large"))
+    qtbot.waitUntil(lambda: row.choice() == ("box", "bottom-left", "large", False),
+                    timeout=5000)
+    assert row.box_size.isEnabled()
+    # Full panel: no corner to pick; then over the metrics (#335).
+    row.box_size.setCurrentIndex(row.box_size.findData("full"))
+    row.box_size.activated.emit(row.box_size.currentIndex())
+    assert box() == ("visualizer", "bottom-left", "full")
+    assert not row.box_corner.isEnabled() and row.box_over.isEnabled()
+    row.box_over.click()
+    assert app.dispatch(LcdSnapshot(key=_KEY)).inset_over_metrics is True
+    # Every tile in before the App closes: a tile still asked for would be
+    # answered "off" into the next test's log.
+    qtbot.waitUntil(lambda: not page._tiles._waiting, timeout=60000)
+
+
+def test_an_app_gone_mid_ask_is_an_answer_the_page_reads(
+        qtbot: Any, app: App, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The App closing while the page waits on a background ask (a window
+    closing, a test ending) is an answer too -- a ``VisualsResult`` /
+    ``LcdSnapshotResult`` that says so, never a plain ``Result``: that one has
+    no ``playing``, and the page raised AttributeError on the GUI thread
+    (2026-11-10, intermittent at teardown).  MUTATION CHECK: drop
+    ``failed=_no_visuals`` from ``_ask_playing`` and pytest-qt reports the
+    AttributeError."""
+    from trcc.ui.gui.trcc_app import TRCCApp
+
+    window = TRCCApp(app=app)
+    qtbot.addWidget(window)
+    window._activate_device(_KEY)
+    page: Any = window._module_pages["visualizer"]
+
+    def gone(_command: Any) -> Any:
+        raise ConnectionError("socket closed")
+
+    monkeypatch.setattr(app, "dispatch", gone)
+    page._listed = True
+    page._ask_playing()
+    page._where.ask(_KEY)
+    qtbot.wait(300)                                   # both answers land
+    assert page.selected_item is None
+
+
+def test_module_picture_places_the_playing_visual_in_the_layout(
+        qtbot: Any, app: App) -> None:
+    """The gui's "Module Picture" (#328), driven in the real window with the
+    real Visualizer: what plays on the panel goes in a rectangle of its
+    layout -- the App saves it, the grid shows the cell, the element draws
+    it, and the background steps aside with its choice kept.  MUTATION
+    CHECK: drop ``module_requested`` from the add panel's MODULE arm."""
+    from PySide6.QtWidgets import QPushButton
+
+    from trcc.core.commands import ResolveOverlay
+    from trcc.core.models import OverlayMode, PanelSource
+    from trcc.ui.gui.trcc_app import TRCCApp
+
+    assert app.dispatch(PlayVisual(key=_KEY, visual="trcc-pipes")).ok
+    window = TRCCApp(app=app)
+    qtbot.addWidget(window)
+    window.replay_initial_devices()
+    window._activate_device(_KEY)
+    settings = window.uc_theme_setting
+    next(b for b in settings.add_panel.findChildren(QPushButton)
+         if b.property("trcc_overlay_mode") == OverlayMode.MODULE).click()
+    placed = [e for e in app.dispatch(ResolveOverlay(key=_KEY)).elements
+              if e.type == "module"]
+    assert len(placed) == 1, placed
+    saved = app.themes.background_config(placed[0].ref)
+    assert saved is not None and saved["visual"] == "trcc-pipes"
+    assert app.media.element(_KEY) is not None
+    assert app.media.live(_KEY, PanelSource.MODULE) is None
+    assert _choice(app)[0] == "visualizer"
+    qtbot.waitUntil(lambda: any(c.mode is OverlayMode.MODULE for c in
+                                settings.overlay_grid._model.all_configs()),
+                    timeout=5000)
+    # Its size, from the inline boxes the cell shows when selected.
+    index = next(i for i, c in enumerate(settings.overlay_grid._model.all_configs())
+                 if c.mode is OverlayMode.MODULE)
+    settings.overlay_grid._on_cell_clicked(index)
+    assert settings.data_table.width_spin.isVisibleTo(settings.data_table)
+    settings.data_table.width_spin.setValue(150)
+    settings.data_table.width_spin.editingFinished.emit()
+    resized = next(e for e in app.dispatch(ResolveOverlay(key=_KEY)).elements
+                   if e.type == "module")
+    assert (resized.width, resized.height) == (150, placed[0].height)

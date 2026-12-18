@@ -95,6 +95,8 @@ class _SmokeRenderer(Renderer):
     def from_raw_rgb24(self, frame: Any) -> Any:
         return _SmokeRenderer._Surface()
 
+    from_raw_rgba = from_raw_rgb24
+
     def decode_image(self, data: bytes) -> Any:
         return _SmokeRenderer._Surface()
 
@@ -126,9 +128,39 @@ def api_client(fake_platform: FakePlatform) -> Iterator[TestClient]:
 # =========================================================================
 
 
+def test_root_lists_exactly_the_routes_the_app_serves(
+    api_client: TestClient,
+) -> None:
+    """``GET /`` names every route the app serves, and nothing else.
+
+    Both directions, because each one caught a real drift: the list was
+    hand-written, named 28 of 165 routes, and two of the 28
+    (``/theme/export``, ``/theme/import``) did not exist.
+    """
+    from fastapi.routing import APIRoute, APIWebSocketRoute
+    from starlette.routing import Route
+
+    from trcc.ui.api.main import api_routes
+
+    # Not ``app.routes``: from FastAPI 0.141 it holds one pathless
+    # placeholder per included router, and the routers' routes are not there.
+    routes = api_routes(cast(FastAPI, api_client.app))
+    sockets = {("WS", r.path) for r in routes if isinstance(r, APIWebSocketRoute)}
+    api_routes = {(m, r.path) for r in routes if isinstance(r, APIRoute)
+                  for m in r.methods or ()}
+    # Any HTTP route at all -- FastAPI's own /docs and /openapi.json too.
+    any_route = {(m, r.path) for r in routes if isinstance(r, Route)
+                 for m in r.methods or ()}
+    listed = [tuple(e.split(maxsplit=1))
+              for e in api_client.get("/").json()["endpoints"]]
+    assert len(listed) == len(set(listed)), "an endpoint is listed twice"
+    assert set(listed) - any_route - sockets == set(), "listed, not served"
+    assert (api_routes | sockets) - set(listed) == set(), "served, not listed"
+
+
 def test_root_returns_endpoint_directory(api_client: TestClient) -> None:
-    """``GET /`` lists every documented endpoint — proves the app
-    constructs + every router included successfully."""
+    """``GET /`` answers with the API's name, version and the canonical
+    routes."""
     resp = api_client.get("/")
     assert resp.status_code == 200
     body = resp.json()
@@ -160,6 +192,22 @@ def test_openapi_schema_loads(api_client: TestClient) -> None:
     assert any(p.startswith("/devices/{key}/led/") for p in schema["paths"])
     assert "/system/info" in schema["paths"]
     assert "/config/temp-unit" in schema["paths"]
+
+
+def test_docs_can_send_the_token(api_client: TestClient) -> None:
+    """``/docs`` had no Authorize button, so with ``--token`` set every call
+    it made answered "invalid token" (#334).  The schema now declares the
+    header the middleware checks, on every route but the exempt ones.
+    MUTATION CHECK: drop the ``_declare_token`` call -- this fails."""
+    schema = api_client.get("/openapi.json").json()
+
+    assert schema["components"]["securitySchemes"] == {
+        "ApiToken": {"type": "apiKey", "in": "header", "name": "X-API-Token"}}
+    assert schema["security"] == [{"ApiToken": []}]
+    assert schema["paths"]["/health"]["get"]["security"] == []
+    assert schema["paths"]["/pair"]["post"]["security"] == []
+    assert "security" not in schema["paths"]["/devices"]["get"], (
+        "a protected route inherits the top-level requirement")
 
 
 # =========================================================================
@@ -849,14 +897,6 @@ def test_display_seek_negative_rejected(api_client: TestClient) -> None:
     assert resp.status_code == 422
 
 
-def test_display_loop_no_playback(api_client: TestClient) -> None:
-    resp = api_client.post(
-        "/devices/0402:3922/display/loop-video",
-        json={"loop": False},
-    )
-    assert resp.status_code == 400
-
-
 @pytest.mark.parametrize("resolution", API_TEST_RESOLUTIONS)
 def test_display_masks_listing_empty(
     api_client: TestClient, resolution: tuple[int, int],
@@ -1343,7 +1383,7 @@ def test_display_tick_dispatches_only_the_animation_tick(
     * No restore: it used to self-prime with ``RestoreDeviceState`` on EVERY
       poll — a push lasted one poll, and a failing restore cost 22 log records
       per request.  The API runs a session now, and the session primes a panel
-      on connect (``App._prime``), once.
+      on connect (``PanelPrime.prime``), once.
     * the tick itself must be ``TickDisplay``; with ``RenderAndSend`` the
       cursor never moves and a polled video sits on frame 0 (#239).
     """
@@ -1418,7 +1458,7 @@ def _attach_sku_device(
         key=key, native_resolution=profile.resolution,
     )
     # cast: a stub carrying only what the routes read -- no transport to open
-    trcc.devices[key] = cast(Device, SimpleNamespace(
+    trcc.connections.devices[key] = cast(Device, SimpleNamespace(
         profile=profile,
         needs_keepalive=False,             # every Device answers it (#228)
         # The REAL dataclass, not a namespace carrying two bytes.  The stub
@@ -1626,7 +1666,7 @@ def test_create_theme_keeps_only_what_a_command_still_reads(tmp_path: Path) -> N
     """``create-theme`` staged every upload in ``uploads/`` and never removed
     one.  An image background is COPIED by LoadImage, so its staged file is
     debris at once; a refused request left everything it had staged.  A mask
-    stays: ApplyMask persists the path it was given.
+    is copied too, into the mask library under its upload's name.
     MUTATION CHECK: drop the ``finally`` cleanup -> both halves fail.
     """
     from trcc.adapters.render.qt import QtRenderer
@@ -1653,9 +1693,14 @@ def test_create_theme_keeps_only_what_a_command_still_reads(tmp_path: Path) -> N
         assert with_mask.status_code == 200, with_mask.text
 
     uploads = trcc.platform.paths().user_content_dir() / "uploads"
-    mask = trcc.settings.for_device("0402:3922").mask_path
-    assert mask is not None
-    assert [p.name for p in uploads.iterdir()] == [Path(mask).name]
+    library = trcc.platform.paths().user_mask_dir(320, 320)
+    assert list(uploads.iterdir()) == []
+    # Filed under the upload's own name, as the CLI's file is: five uploads
+    # of bg.png made five single-image/<hex> copies before (2026-11-13).
+    single = trcc.platform.paths().user_content_dir() / "single-image"
+    assert sorted(d.name for d in single.iterdir()) == ["bg"]
+    assert trcc.settings.for_device("0402:3922").mask_path == str(
+        library / "custom_mask" / "01.png")
 
 
 
@@ -1905,7 +1950,7 @@ def test_a_web_url_is_not_a_path(panel_api: tuple[TestClient, App]) -> None:
     resp = client.post(f"/devices/{_KEY}/display/media-player",
                        json={"uri": "https://example.com/stream.m3u8"})
     assert resp.status_code == 200
-    assert app.settings.for_device(_KEY).media_player_uri == (
+    assert app.settings.for_device(_KEY).chosen_media == (
         "https://example.com/stream.m3u8")
 
 
@@ -2245,3 +2290,47 @@ def test_dispatch_says_a_refusal_as_an_error(api_client: TestClient) -> None:
     resp = api_client.post("/dispatch", json={"command": "OpenRgbPorts"})
     assert (resp.status_code, resp.json()) == (
         400, {"detail": "RGB Lighting is off -- turn it on in Modules"})
+
+
+def test_a_token_pasted_into_a_path_never_reaches_the_log(
+    api_client: TestClient, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#334: a token pasted where the device key goes was rejected -- and the
+    rejection, and the request line, logged the path: the token, in the
+    report its owner then attached to a public issue.  A token-shaped
+    segment is ``<redacted>`` in every API log line; a device key is not.
+    MUTATION CHECK: log ``request.url.path`` raw in ``check_token`` and the
+    token is in the log."""
+    import logging
+    import secrets
+
+    from trcc.ui.api.main import configure_auth
+
+    token = secrets.token_urlsafe(32)
+    configure_auth(token)
+    try:
+        with caplog.at_level(logging.INFO, logger="trcc.ui.api"):
+            resp = api_client.post(f"/devices/{token}/display/brightness",
+                                   json={"level": 25})
+            api_client.post("/devices/87ad:70db/display/brightness",
+                            json={"level": 25})
+    finally:
+        configure_auth(None)
+    assert resp.status_code == 401
+    assert token not in caplog.text
+    assert "/devices/<redacted>/display/brightness" in caplog.text
+    assert "/devices/87ad:70db/display/brightness" in caplog.text
+
+
+@pytest.mark.parametrize(("path", "logged"), [
+    ("/devices/0402:3922/display", "/devices/0402:3922/display"),
+    ("/themes/Theme1.zip", "/themes/Theme1.zip"),
+    ("/devices/oGO2ZVLPAgSJQ7xfST2M0jc1SqTAlItFNK_lHZRS7I8/display/brightness",
+     "/devices/<redacted>/display/brightness"),
+    ("/x/abcdefghijklmnopqrstuv", "/x/<redacted>"),          # 22: the least made
+    ("/x/abcdefghijklmnopqrstu", "/x/abcdefghijklmnopqrstu"),  # 21: not one
+])
+def test_only_a_token_shaped_segment_is_redacted(path: str, logged: str) -> None:
+    from trcc.ui.api._shared import loggable_path
+
+    assert loggable_path(path) == logged

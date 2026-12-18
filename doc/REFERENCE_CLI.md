@@ -29,6 +29,7 @@ trcc [OPTIONS] COMMAND [ARGS]...
 - [`trcc dispatch`](#trcc-dispatch)
 - [`trcc doctor`](#trcc-doctor)
 - [`trcc gui`](#trcc-gui)
+- [`trcc hud`](#trcc-hud)
 - [`trcc kill`](#trcc-kill)
 - [`trcc qtgui`](#trcc-qtgui)
 - [`trcc quickstart`](#trcc-quickstart)
@@ -129,6 +130,14 @@ trcc gui [OPTIONS]
 |---|---|
 | `--resume`, `--tray`, `--minimized` | Start hidden in the system tray instead of showing the window — used by XDG autostart on login. The last-used theme is restored automatically. |
 | `--decorated` | Draw the window with your desktop's normal title bar and borders instead of the frameless Windows-style shell. Use it if the window will not move or your window manager does not decorate frameless windows. |
+
+### `trcc hud`
+
+Launch hudgui -- the gui redesigned as a HUD: a chrome menu bar, the live panel preview, and panels that drop down over it.
+
+```bash
+trcc hud
+```
 
 ### `trcc kill`
 
@@ -478,6 +487,18 @@ trcc display boot-anim [OPTIONS] KEY FRAMES_DIR
 |---|---|
 | `--delay`, `-d` `DELAY_DS` | Dwell time per frame in deciseconds (10 = 1.0 s, max 25 = 2.5 s) |
 
+### `trcc display clear-inset`
+
+Take the box away; the theme under it is untouched.
+
+```bash
+trcc display clear-inset KEY
+```
+
+| Argument | Description |
+|---|---|
+| `KEY` | Device key, e.g. 0402:3922 |
+
 ### `trcc display color`
 
 Display a single solid color on the LCD. Smallest path that exercises the full wire chain (handshake-derived profile + DisplayService encoder + Device.send). Useful diagnostic for confirming a device class works end-to-end on real hardware.
@@ -626,19 +647,6 @@ trcc display load-video [OPTIONS] KEY PATH
 | `--end`, `-e` `END_MS` | Cut to here, in milliseconds (default: the file's end). |
 | `--rotation`, `-r` `ROTATION` | Rotation in degrees: 0 / 90 / 180 / 270. |
 
-### `trcc display loop-video`
-
-Toggle whether video wraps at the end or sticks at the last frame.
-
-```bash
-trcc display loop-video KEY STATE
-```
-
-| Argument | Description |
-|---|---|
-| `KEY` | Device key |
-| `STATE` | 'on' (loop) or 'off' (single-pass) |
-
 ### `trcc display mask-position`
 
 Position the mask overlay within the canvas.
@@ -703,7 +711,7 @@ trcc display overlay-add [OPTIONS] KEY TYPE_
 | Argument | Description |
 |---|---|
 | `KEY` | Device key, e.g. 0402:3922 |
-| `TYPE_` | 'text' / 'metric' / 'clock' |
+| `TYPE_` | 'text' / 'metric' / 'clock' / 'module' |
 
 | Option | Description |
 |---|---|
@@ -719,6 +727,9 @@ trcc display overlay-add [OPTIONS] KEY TYPE_
 | `--bold` | -- |
 | `--italic` | -- |
 | `--show-unit` | Draw the metric's unit (°C/%/MHz/RPM) after the number, or the bare number when the unit is baked into the theme art |
+| `--ref` `REF` | What a module draws (type=module): <folder>/<id> |
+| `--width` `WIDTH` | The module picture's width (type=module) |
+| `--height` `HEIGHT` | Its height (type=module) |
 | `--id` `ELEMENT_ID` | Explicit element id (default: auto-generated UUID) |
 
 ### `trcc display overlay-background`
@@ -804,6 +815,9 @@ trcc display overlay-update [OPTIONS] KEY ELEMENT_ID
 | `--bold` | -- |
 | `--italic` | -- |
 | `--show-unit` | Draw the metric's unit (°C/%/MHz/RPM) after the number, or the bare number when the unit is baked into the theme art |
+| `--ref` `REF` | -- |
+| `--width` `WIDTH` | -- |
+| `--height` `HEIGHT` | -- |
 
 ### `trcc display pause-video`
 
@@ -817,6 +831,26 @@ trcc display pause-video KEY STATE
 |---|---|
 | `KEY` | Device key |
 | `STATE` | 'on' (pause) or 'off' (resume) |
+
+### `trcc display place-module`
+
+Put what a module draws on the panel now in a rectangle of its layout.
+
+```bash
+trcc display place-module [OPTIONS] KEY [MODULE]
+```
+
+| Argument | Description |
+|---|---|
+| `KEY` | Device key, e.g. 0402:3922 |
+| `MODULE` | The module whose picture the layout gets (default: the one drawing on the panel now) *(optional)* |
+
+| Option | Description |
+|---|---|
+| `--x` `X` | Left edge |
+| `--y` `Y` | Top edge |
+| `--width` `WIDTH` | Width (0: the rest of the panel from x, y) |
+| `--height` `HEIGHT` | Height (0: the rest of the panel from x, y) |
 
 ### `trcc display play`
 
@@ -967,6 +1001,25 @@ trcc display set-fit-mode KEY MODE
 | `KEY` | Device key, e.g. 0402:3922 |
 | `MODE` | Fit mode: 'width' (letterbox), 'height' (pillarbox), 'stretch' |
 
+### `trcc display set-inset`
+
+Put a module's picture in a box over the panel's theme.
+
+```bash
+trcc display set-inset [OPTIONS] KEY MODULE
+```
+
+| Argument | Description |
+|---|---|
+| `KEY` | Device key, e.g. 0402:3922 |
+| `MODULE` | The module whose picture goes in the box |
+
+| Option | Description |
+|---|---|
+| `--corner` `CORNER` | Corner: top-left, top-right, bottom-left, bottom-right |
+| `--size` `SIZE` | Size: small, medium, large, full |
+| `--over-metrics` | Draw the box over the metrics instead of under them |
+
 ### `trcc display set-orientation`
 
 Set per-device rotation.
@@ -982,7 +1035,7 @@ trcc display set-orientation KEY DEGREES
 
 ### `trcc display sleep`
 
-Blank the panel so it goes dark (the shutdown / turn-off action). Sends a solid-black frame (LCD) or an all-off payload (LED) — the same Command the GUI + daemon fire at PC shutdown so the screen doesn't hold its last image lit. Idempotent; auto-connects in a fresh process.
+Blank the panel until `trcc display restore-theme` turns it back on. Sends a solid-black frame (LCD) or an all-off payload (LED) — the same Command the GUI + daemon fire at PC shutdown so the screen doesn't hold its last image lit. The black frame holds the panel, so brightness alone does not wake it; `restore-theme` does, and on an LED device any LED setting does (#334). Idempotent; auto-connects in a fresh process.
 
 ```bash
 trcc display sleep KEY
@@ -1129,7 +1182,7 @@ trcc display video-duration PATH
 
 ### `trcc display video-status`
 
-Report what the device's video playback is doing (read-only). Answers "is a video loaded, where is it, how fast" without rendering a frame — the query half of the video surface, alongside `play-video` / `stop-video` / `pause-video` / `seek-video` / `loop-video`.
+Report what the device's video playback is doing (read-only). Answers "is a video loaded, where is it, how fast" without rendering a frame — the query half of the video surface, alongside `play-video` / `stop-video` / `pause-video` / `seek-video`.
 
 ```bash
 trcc display video-status KEY
@@ -2166,7 +2219,7 @@ trcc system sensors
 
 ### `trcc system setup`
 
-Run the OS-specific setup (udev rules on Linux, WinUSB guide on Windows). Applies by default — this is the documented first-run step, so making it refuse without a flag would put a wall in front of onboarding. `--dry-run` is the only way to not apply. `--yes` used to mean the opposite of what it said. It was wired to the platform's `interactive` flag, where `False` meant "change nothing", so `trcc system setup --yes` PREVIEWED the udev rules instead of writing them and then reported success — and the user hit permission errors on a device the setup had told them was configured (#285). It is kept and now simply means "apply", which is what anyone passing it intended; there is no confirmation of our own to skip, and the sudo password prompt is not something a flag here can or should suppress.
+Run the OS-specific setup (udev rules on Linux, WinUSB guide on Windows). Applies by default — this is the documented first-run step, so making it refuse without a flag would put a wall in front of onboarding. `--dry-run` is the only way to not apply. `--yes` used to mean the opposite of what it said. It was wired to the platform's `interactive` flag, where `False` meant "change nothing", so `trcc system setup --yes` PREVIEWED the udev rules instead of writing them and then reported success — and the user hit permission errors on a device the setup had told them was configured (#285). It is kept and now simply means "apply", which is what anyone passing it intended; there is no confirmation of our own to skip, and the sudo password prompt is not something a flag here can or should suppress. One question IS asked, and `--yes` does not answer it: where this system's ffmpeg cannot play Apple (HEVC) video, setup offers to install a full one. That adds a third-party repository, so it is asked of a person at the terminal, defaults to No, and is never asked on `--dry-run` or with no terminal (the install script, CI).
 
 ```bash
 trcc system setup [OPTIONS]
@@ -2265,7 +2318,7 @@ trcc theme cloud-load KEY THEME_ID
 
 ### `trcc theme create`
 
-One-shot theme builder: bg + optional mask + overlay metrics → save. Mirrors legacy `trcc theme --save`. Dispatches a chain of existing Commands: `LoadImage` for the background, `UploadCustomMask` if `--mask` given, `AddOverlayElement` per `--metric` arg, then `SaveTheme` to persist the result. Stops on the first failure and leaves the device in whatever state was reached.
+One-shot theme builder: background + optional mask + overlay -> save. Mirrors legacy `trcc theme --save`. Dispatches `CreateTheme`, the Command the API's create-theme dispatches too. The name and the overlay are checked before the panel changes, so a bad one changes nothing; a background or mask that will not open is found as it is shown.
 
 ```bash
 trcc theme create [OPTIONS] KEY NAME
@@ -2278,9 +2331,11 @@ trcc theme create [OPTIONS] KEY NAME
 
 | Option | Description |
 |---|---|
-| `--bg`, `-b` `BACKGROUND` | Background image (PNG/JPG/BMP/WEBP) |
-| `--mask` `MASK` | Optional mask PNG to overlay (custom_<name>/01.png) |
+| `--bg`, `-b` `BACKGROUND` | Background picture (.bmp, .jpeg, .jpg, .png, .webp) or video (.avi, .gif, .mkv, .mov, .mp4, .webm, .zt) |
+| `--mask` `MASK` | Optional mask picture; also kept in the mask library as custom_<file name> |
+| `--overlay` `OVERLAY` | Optional overlay file, {"elements": [...]} -- before any --metric |
 | `--metric`, `-m` `METRIC` | Overlay metric spec: 'metric_key:x,y[:color[:size]]' — e.g. 'cpu:temp:160,90:#ff8800:24'. color defaults to '#ffffff', size defaults to 16. Repeatable. |
+| `--overwrite` | Replace an existing theme of that name. |
 
 ### `trcc theme delete`
 

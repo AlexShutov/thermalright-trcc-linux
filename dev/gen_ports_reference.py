@@ -5,7 +5,7 @@ Same source of truth, and the same reason, as ``dev/gen_cli_reference.py``:
 the hand-written table drifted. CLAUDE.md's "Other ABCs" table listed **four**
 ports when the tree has **28**, and two of those four pointed at files that no
 longer contain them — ``UsbTransport`` in ``adapters/device/hid.py`` (the class
-does not exist; it is ``BulkTransport`` / ``ScsiTransport`` in ``core/ports.py``)
+does not exist; it is ``BulkTransport`` / ``ScsiTransport`` in ``core/ports/transports.py``)
 and ``SegmentDisplay`` in ``adapters/device/led_segment.py`` (it moved to
 ``services/``).
 
@@ -117,6 +117,10 @@ def _all_classes() -> list[type]:
     """
     import gc
 
+    # A class nothing holds any more lingers until a collection runs, and the
+    # suite runs with automatic collection off: one worker counted a fifth
+    # BaseScsiTransport (3.15, 2026-11-12).  Collect first; dead is not built.
+    gc.collect()
     return [
         obj for obj in gc.get_objects()
         if issubclass(type(obj), type)

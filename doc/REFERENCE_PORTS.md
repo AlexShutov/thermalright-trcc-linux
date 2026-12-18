@@ -6,15 +6,16 @@ Every abstract contract in the tree: what a new implementation must write, what 
 
 Ordered **cheapest to extend first** — the ports at the top are where this codebase welcomes a contributor, the ones at the bottom are where it does not yet.
 
-88 ports.
+98 ports.
 
 | port | implement | inherit | implementations |
 |---|---|---|---|
-| [`BaseSendTask`](#basesendtask) | 1 | 4 | 4 |
-| [`Command`](#command) | 1 | 1 | 171 |
-| [`CpuSource`](#cpusource) | 1 | 5 | 11 |
+| [`BaseSendTask`](#basesendtask) | 1 | 4 | 6 |
+| [`Command`](#command) | 1 | 1 | 179 |
+| [`CpuSource`](#cpusource) | 1 | 5 | 12 |
 | [`DataInstaller`](#datainstaller) | 1 | 0 | 1 |
 | [`HttpFetcher`](#httpfetcher) | 1 | 0 | 2 |
+| [`MetricsPort`](#metricsport) | 1 | 0 | 1 |
 | [`MissPolicy`](#misspolicy) | 1 | 0 | 2 |
 | [`ModuleCommand`](#modulecommand) | 1 | 1 | 18 |
 | [`ModuleQuery`](#modulequery) | 1 | 0 | 6 |
@@ -25,16 +26,17 @@ Ordered **cheapest to extend first** — the ports at the top are where this cod
 | [`ScreenCapture`](#screencapture) | 1 | 1 | 4 |
 | [`SignatureChecker`](#signaturechecker) | 1 | 0 | 1 |
 | [`ThemesPort`](#themesport) | 1 | 0 | 1 |
-| [`UserInterface`](#userinterface) | 1 | 11 | 5 |
-| [`_QtUI`](#_qtui) | 1 | 4 | 2 |
+| [`UserInterface`](#userinterface) | 1 | 11 | 6 |
+| [`_QtUI`](#_qtui) | 1 | 4 | 3 |
+| [`BackgroundLayer`](#backgroundlayer) | 2 | 1 | 4 |
 | [`BaseGlSurface`](#baseglsurface) | 2 | 1 | 3 |
 | [`BaseModule`](#basemodule) | 2 | 0 | 2 |
 | [`DataInstallRunner`](#datainstallrunner) | 2 | 0 | 2 |
-| [`FilesPort`](#filesport) | 2 | 0 | 1 |
 | [`FrameSource`](#framesource) | 2 | 0 | 3 |
 | [`FramesPort`](#framesport) | 2 | 0 | 1 |
 | [`GpuPort`](#gpuport) | 2 | 0 | 1 |
-| [`IdentifiedSource`](#identifiedsource) | 2 | 0 | 25 |
+| [`IdentifiedSource`](#identifiedsource) | 2 | 0 | 26 |
+| [`Layer`](#layer) | 2 | 0 | 9 |
 | [`LedSource`](#ledsource) | 2 | 0 | 1 |
 | [`LightsPort`](#lightsport) | 2 | 0 | 1 |
 | [`Module`](#module) | 2 | 10 | 2 |
@@ -46,20 +48,21 @@ Ordered **cheapest to extend first** — the ports at the top are where this cod
 | [`_HidBinding`](#_hidbinding) | 2 | 0 | 2 |
 | [`_MappingPort`](#_mappingport) | 2 | 0 | 2 |
 | [`AppService`](#appservice) | 3 | 0 | 1 |
-| [`BackgroundKind`](#backgroundkind) | 3 | 0 | 1 |
+| [`BackgroundKind`](#backgroundkind) | 3 | 1 | 1 |
 | [`BaseBulkDevice`](#basebulkdevice) | 3 | 0 | 4 |
 | [`BaseDevice`](#basedevice) | 3 | 4 | 5 |
 | [`BoardTempSource`](#boardtempsource) | 3 | 0 | 2 |
-| [`CommandBus`](#commandbus) | 3 | 1 | 7 |
+| [`CommandBus`](#commandbus) | 3 | 1 | 8 |
 | [`Device`](#device) | 3 | 15 | 5 |
 | [`DiskSource`](#disksource) | 3 | 0 | 3 |
-| [`DramSource`](#dramsource) | 3 | 0 | 1 |
+| [`DramSource`](#dramsource) | 3 | 0 | 2 |
 | [`FanSource`](#fansource) | 3 | 2 | 4 |
+| [`FilesPort`](#filesport) | 3 | 0 | 1 |
 | [`GpuSource`](#gpusource) | 3 | 10 | 14 |
 | [`HotplugMonitor`](#hotplugmonitor) | 3 | 0 | 5 |
 | [`IpcChannel`](#ipcchannel) | 3 | 1 | 2 |
 | [`ModuleDevices`](#moduledevices) | 3 | 0 | 4 |
-| [`ModuleHost`](#modulehost) | 3 | 13 | 1 |
+| [`ModuleHost`](#modulehost) | 3 | 15 | 1 |
 | [`RamAccess`](#ramaccess) | 3 | 0 | 3 |
 | [`RgbMirror`](#rgbmirror) | 3 | 1 | 3 |
 | [`SendScheduler`](#sendscheduler) | 3 | 0 | 2 |
@@ -75,29 +78,36 @@ Ordered **cheapest to extend first** — the ports at the top are where this cod
 | [`HardwarePort`](#hardwareport) | 4 | 0 | 1 |
 | [`MemorySource`](#memorysource) | 4 | 0 | 2 |
 | [`ModuleStore`](#modulestore) | 4 | 0 | 1 |
-| [`PackageManager`](#packagemanager) | 4 | 0 | 3 |
-| [`PaintedVisual`](#paintedvisual) | 4 | 3 | 13 |
+| [`OverlayPort`](#overlayport) | 4 | 0 | 1 |
+| [`PaintedVisual`](#paintedvisual) | 4 | 3 | 14 |
 | [`Paths`](#paths) | 4 | 15 | 5 |
-| [`SendTask`](#sendtask) | 4 | 1 | 5 |
+| [`SendTask`](#sendtask) | 4 | 1 | 7 |
 | [`SmBus`](#smbus) | 4 | 0 | 1 |
-| [`BaseVisual`](#basevisual) | 5 | 0 | 16 |
+| [`_InTerminal`](#_interminal) | 4 | 3 | 4 |
+| [`BaseVisual`](#basevisual) | 5 | 0 | 17 |
 | [`BulkTransport`](#bulktransport) | 5 | 2 | 2 |
 | [`DdpListener`](#ddplistener) | 5 | 0 | 1 |
 | [`GlVisual`](#glvisual) | 5 | 0 | 2 |
+| [`PreviewRun`](#previewrun) | 5 | 0 | 1 |
 | [`RamLights`](#ramlights) | 5 | 0 | 1 |
 | [`ScsiTransport`](#scsitransport) | 5 | 0 | 4 |
 | [`SettingsPort`](#settingsport) | 5 | 0 | 1 |
 | [`SuperIoChip`](#superiochip) | 5 | 0 | 3 |
-| [`VisualEngine`](#visualengine) | 5 | 0 | 16 |
+| [`VideoDecode`](#videodecode) | 5 | 0 | 1 |
+| [`VisualEngine`](#visualengine) | 5 | 0 | 17 |
 | [`AutostartManager`](#autostartmanager) | 6 | 0 | 4 |
 | [`Diagnostics`](#diagnostics) | 7 | 0 | 1 |
+| [`PackageManager`](#packagemanager) | 7 | 0 | 4 |
+| [`VideoTool`](#videotool) | 8 | 0 | 1 |
 | [`RgbSkin`](#rgbskin) | 9 | 0 | 2 |
-| [`SensorEnumerator`](#sensorenumerator) | 11 | 8 | 1 |
+| [`FeedServices`](#feedservices) | 11 | 0 | 1 |
+| [`SensorEnumerator`](#sensorenumerator) | 11 | 13 | 1 |
 | [`BaseOS`](#baseos) | 12 | 19 | 8 |
-| [`Renderer`](#renderer) | 13 | 9 | 1 |
-| [`Platform`](#platform) | 25 | 9 | 8 |
-| [`ContentStore`](#contentstore) | 32 | 0 | 1 |
-| [`ModuleServices`](#moduleservices) | 35 | 0 | 1 |
+| [`DrawingServices`](#drawingservices) | 14 | 0 | 1 |
+| [`Renderer`](#renderer) | 14 | 10 | 1 |
+| [`ResourceServices`](#resourceservices) | 18 | 0 | 1 |
+| [`Platform`](#platform) | 25 | 11 | 8 |
+| [`ContentStore`](#contentstore) | 34 | 0 | 1 |
 
 ---
 
@@ -115,7 +125,7 @@ _run(now: 'float') -> float
 
 **You inherit (4):** `key` · `run_once` · `wait` · `wake`
 
-**Implementations (4):** `GameModeTask` · `ReconnectWatcher` · `SlideshowDriver` · `SourceDriver`
+**Implementations (6):** `GameModeTask` · `InsetDriver` · `OverlayDriver` · `ReconnectWatcher` · `SlideshowDriver` · `SourceDriver`
 
 ## Command
 
@@ -131,11 +141,11 @@ execute(app: 'App') -> R_co
 
 **You inherit (1):** `refusal`
 
-**Implementations (171):** `AddOverlayElement` · `AdvanceSlideshow` · `ApplyMask` · `BlinkAuraHeader` · `BrowseModules` · `BuildPreview` · `CaptureSourceFrame` · `CheckForUpdate` · `ClearModuleSource` · `ConfigureSlideshow` · `ConnectDevice` · `ControlCenterSnapshot` · `CurrentFrame` · `DaemonStatus` · `DeleteOverlayElement` · `DeleteTheme` · `DeviceCanvas` · `DeviceConnectionIssues` · `DeviceState` · `DisableAutostart` · `DisconnectDevice` · `DiscoverDevices` · `DownloadCloudTheme` · `EnableAutostart` · `EnableLedTestMode` · `EnableOverlay` · `EnsureConnected` · `EnsureDataDownload` · `ExportCurrentTheme` · `ExportDcTheme` · `ExportOverlay` · `ExportTheme` · `ExportVideoClip` · `GenerateDebugReport` · `GetAutostartStatus` · `GetFirstRunStatus` · `GetPaths` · `GetPlatformInfo` · `GetSensorDashboard` · `ImportTheme` · `InitializeLed` · `InstallModule` · `InstallModuleFolder` · `KeepAliveLoop` · `LcdSnapshot` · `LedSnapshot` · `ListCloudThemes` · `ListDevices` · `ListDiskSensors` · `ListDisks` · `ListFans` · `ListFonts` · `ListGpus` · `ListLanguages` · `ListLedModes` · `ListLedStyles` · `ListMasks` · `ListMemorySlots` · `ListModules` · `ListSensors` · `ListThemes` · `ListVisuals` · `ListWebThemes` · `LoadCloudTheme` · `LoadImage` · `LoadTheme` · `LoadVideo` · `LoopVideo` · `MarkFirstRunDone` · `ModuleIcon` · `OpenRgbPorts` · `PauseVideo` · `PlayVideo` · `PlayVisual` · `PreviewSize` · `ProbeVideoDuration` · `ProvideApiTls` · `RamLighting` · `ReadModuleFolder` · `ReadSensors` · `RecentColors` · `RefreshAutostart` · `RememberColor` · `RemoveModule` · `RenderAndSend` · `RenderDcStandalone` · `RenderLed` · `ResetDevice` · `ResolveOverlay` · `ResolveThemeDirectories` · `RestoreDeviceState` · `RgbFollow` · `RgbLights` · `RunDoctor` · `RunHealthCheck` · `RunQuickstart` · `RunSetup` · `RunUpgrade` · `SaveTheme` · `ScanRgbLights` · `SeekVideo` · `SelectZone` · `SendColor` · `SendFrame` · `SendImage` · `SendScreencastFrame` · `SetAuraEffect` · `SetAuraLeds` · `SetBackground` · `SetBackgroundMode` · `SetBrightness` · `SetClockFormat` · `SetDateFormat` · `SetDeveloperMode` · `SetDiskDevice` · `SetFitMode` · `SetGameMode` · `SetGpuDevice` · `SetHddEnabled` · `SetLanguage` · `SetLedBrightness` · `SetLedColor` · `SetLedColors` · `SetLedLoadSource` · `SetLedMode` · `SetLedTempSource` · `SetLedZoneBrightness` · `SetLedZoneColor` · `SetLedZoneMode` · `SetLedZoneSync` · `SetLedZoneSyncInterval` · `SetLedZoneSyncZones` · `SetLinkedColor` · `SetMaskPosition` · `SetMaskVisible` · `SetMediaPlayer` · `SetMemoryRatio` · `SetModuleEnabled` · `SetOrientation` · `SetOverlayBackground` · `SetOverlayConfig` · `SetRamEffect` · `SetRamLighting` · `SetRefreshInterval` · `SetRgbFollow` · `SetScreencastRegion` · `SetSensorDashboard` · `SetSlideshow` · `SetSplitMode` · `SetTempUnit` · `SetTimeFormat` · `SetVisualCenter` · `SetVisualPicture` · `SetVisualSettings` · `SetWeekStart` · `SleepDevice` · `StartScreencast` · `StopDaemon` · `StopScreencast` · `StopVideo` · `TickDisplay` · `TickGameMode` · `ToggleLed` · `ToggleVideo` · `UnlockModuleDevices` · `UpdateOverlayElement` · `UpdateStatus` · `UploadBootAnimation` · `UploadCustomMask` · `VideoStatus` · `VisualTile`
+**Implementations (179):** `AddOverlayElement` · `AdvanceSlideshow` · `ApplyMask` · `BlinkAuraHeader` · `BrowseModules` · `BuildPreview` · `CaptureSourceFrame` · `CheckForUpdate` · `ClearInset` · `ClearModuleSource` · `ConfigureSlideshow` · `ConnectDevice` · `ControlCenterSnapshot` · `CreateTheme` · `CurrentFrame` · `DaemonStatus` · `DeleteOverlayElement` · `DeleteTheme` · `DeviceCanvas` · `DeviceConnectionIssues` · `DeviceState` · `DisableAutostart` · `DisconnectDevice` · `DiscoverDevices` · `DownloadCloudTheme` · `EnableAutostart` · `EnableLedTestMode` · `EnableOverlay` · `EnsureConnected` · `EnsureDataDownload` · `ExportCurrentTheme` · `ExportDcTheme` · `ExportOverlay` · `ExportTheme` · `ExportVideoClip` · `GenerateDebugReport` · `GetAutostartStatus` · `GetFirstRunStatus` · `GetPaths` · `GetPlatformInfo` · `GetSensorDashboard` · `ImportTheme` · `InitializeLed` · `InstallFullFfmpeg` · `InstallModule` · `InstallModuleFolder` · `KeepAliveLoop` · `LcdSnapshot` · `LedSnapshot` · `ListCloudThemes` · `ListDevices` · `ListDiskSensors` · `ListDisks` · `ListFans` · `ListFonts` · `ListGpus` · `ListLanguages` · `ListLedModes` · `ListLedStyles` · `ListMasks` · `ListMemorySlots` · `ListModules` · `ListSensors` · `ListThemes` · `ListVisuals` · `ListWebThemes` · `LoadCloudTheme` · `LoadImage` · `LoadTheme` · `LoadVideo` · `MarkFirstRunDone` · `ModuleIcon` · `OpenRgbPorts` · `PauseVideo` · `PlaceModule` · `PlayVideo` · `PlayVisual` · `PreviewClip` · `PreviewSize` · `ProbeVideoDuration` · `ProvideApiTls` · `RamLighting` · `ReadModuleFolder` · `ReadSensors` · `RecentColors` · `RefreshAutostart` · `RememberColor` · `RemoveModule` · `RenderAndSend` · `RenderDcStandalone` · `RenderLed` · `ResetDevice` · `ResolveOverlay` · `ResolveThemeDirectories` · `RestoreDeviceState` · `RgbFollow` · `RgbLights` · `RunDoctor` · `RunHealthCheck` · `RunQuickstart` · `RunSetup` · `RunUpgrade` · `SaveTheme` · `ScanRgbLights` · `SeekVideo` · `SelectZone` · `SendColor` · `SendFrame` · `SendImage` · `SendScreencastFrame` · `SetAuraEffect` · `SetAuraLeds` · `SetBackground` · `SetBackgroundMode` · `SetBrightness` · `SetClockFormat` · `SetDateFormat` · `SetDeveloperMode` · `SetDiskDevice` · `SetFitMode` · `SetGameMode` · `SetGpuDevice` · `SetHddEnabled` · `SetInset` · `SetLanguage` · `SetLedBrightness` · `SetLedColor` · `SetLedColors` · `SetLedLoadSource` · `SetLedMode` · `SetLedTempSource` · `SetLedZoneBrightness` · `SetLedZoneColor` · `SetLedZoneMode` · `SetLedZoneSync` · `SetLedZoneSyncInterval` · `SetLedZoneSyncZones` · `SetLinkedColor` · `SetMaskPosition` · `SetMaskVisible` · `SetMediaPlayer` · `SetMemoryRatio` · `SetModuleEnabled` · `SetOrientation` · `SetOverlayBackground` · `SetOverlayConfig` · `SetRamEffect` · `SetRamLighting` · `SetRefreshInterval` · `SetRgbFollow` · `SetScreencastRegion` · `SetSensorDashboard` · `SetSlideshow` · `SetSplitMode` · `SetTempUnit` · `SetTimeFormat` · `SetVisualCenter` · `SetVisualPicture` · `SetVisualSettings` · `SetWeekStart` · `ShowBackground` · `SleepDevice` · `StartScreencast` · `StopClipPreview` · `StopDaemon` · `StopScreencast` · `StopVideo` · `TickClipPreview` · `TickDisplay` · `TickGameMode` · `ToggleLed` · `ToggleVideo` · `UnlockModuleDevices` · `UpdateOverlayElement` · `UpdateStatus` · `UploadBootAnimation` · `UploadCustomMask` · `VideoStatus` · `VisualTile`
 
 ## CpuSource
 
-`core/ports.py`
+`core/ports/sensors.py`
 
 Primary CPU.  usage/freq nearly always present; temp/power may be None.
 
@@ -147,11 +157,11 @@ name() -> str
 
 **You inherit (5):** `freq` · `power` · `temp` · `temp_label` · `usage`
 
-**Implementations (11):** `CpuSourceChain` · `HwinfoCpu` · `HwmonCpu` · `LhmCpu` · `MacosHidCpu` · `PawnioCpu` · `PowermetricsCpu` · `PsutilCpu` · `SmcCpu` · `SysctlCpu` · `WmiAcpiCpu`
+**Implementations (12):** `CpuSourceChain` · `HwinfoCpu` · `HwmonCpu` · `LhmCpu` · `MacosHidCpu` · `PawnioCpu` · `PdhCpu` · `PowermetricsCpu` · `PsutilCpu` · `SmcCpu` · `SysctlCpu` · `WmiAcpiCpu`
 
 ## DataInstaller
 
-`core/ports.py`
+`core/ports/data.py`
 
 Port for installing on-demand data archives (themes / web / masks).
 
@@ -165,7 +175,7 @@ install(archive_name: 'str', target_dir: 'Path', subpath: 'str' = '') -> bool
 
 ## HttpFetcher
 
-`core/ports.py`
+`core/ports/platform.py`
 
 Tiny port for "fetch bytes from URL" used by cloud-theme adapters.
 
@@ -176,6 +186,20 @@ fetch(url: 'str', timeout_s: 'float' = 30.0, max_bytes: 'int | None' = None, all
 ```
 
 **Implementations (2):** `OfflineHttpFetcher` · `UrllibHttpFetcher`
+
+## MetricsPort
+
+`core/ports/modules.py`
+
+The ``metrics`` capability: readings the module adds, each declared in its ``module.json`` (``ModuleMetric``).  A theme shows one like any sensor's, by its id: ``<module>:<name>``, or ``<module>:<name>:temp`` for a °C one -- which then shows in °F for a user who chose it.
+
+**You implement (1):**
+
+```python
+publish(name: 'str', value: 'float | None') -> None
+```
+
+**Implementations (1):** `_Metrics`
 
 ## MissPolicy
 
@@ -223,7 +247,7 @@ run(module: 'M') -> R_co
 
 ## NetworkPort
 
-`core/ports.py`
+`core/ports/modules.py`
 
 The ``network`` capability: fetching from the internet sites the module's manifest names (``network_hosts``) -- https, the default port, every redirect held to the same rule, at most ``MODULE_FETCH_MAX_BYTES``.
 
@@ -237,7 +261,7 @@ fetch(url: 'str') -> bytes
 
 ## PasswordPort
 
-`core/ports.py`
+`core/ports/modules.py`
 
 The ``password`` capability: system access the user grants once.
 
@@ -265,7 +289,7 @@ execute(app: 'App') -> R_co
 
 ## ReadingsPort
 
-`core/ports.py`
+`core/ports/modules.py`
 
 The ``readings`` capability: the computer's sensor readings.
 
@@ -279,7 +303,7 @@ latest() -> Mapping[str, float] | None
 
 ## ScreenCapture
 
-`core/ports.py`
+`core/ports/modules.py`
 
 Port for "grab a rectangle off the desktop right now".
 
@@ -295,7 +319,7 @@ grab_region(x: 'int', y: 'int', width: 'int', height: 'int') -> RawFrame
 
 ## SignatureChecker
 
-`core/ports.py`
+`core/ports/modules.py`
 
 Checks one signature, so the module index's trust rules (``services/module_trust.py``) stay free of a crypto library.
 
@@ -309,7 +333,7 @@ verify(key: 'bytes', message: 'bytes', signature: 'bytes') -> bool
 
 ## ThemesPort
 
-`core/ports.py`
+`core/ports/modules.py`
 
 The ``themes`` capability: backgrounds themes carry.
 
@@ -335,7 +359,7 @@ run() -> int
 
 **You inherit (11):** `announce` · `bring_up` · `compose` · `dispatch` · `events` · `on_app_gone` · `preflight` · `remote` · `start` · `stop` · `teardown`
 
-**Implementations (5):** `ApiUI` · `CliUI` · `DaemonUI` · `GuiUI` · `QtGuiUI`
+**Implementations (6):** `ApiUI` · `CliUI` · `DaemonUI` · `GuiUI` · `HudUI` · `QtGuiUI`
 
 ## _QtUI
 
@@ -351,7 +375,24 @@ run() -> int
 
 **You inherit (4):** `announce` · `compose` · `stop` · `teardown`
 
-**Implementations (2):** `GuiUI` · `QtGuiUI`
+**Implementations (3):** `GuiUI` · `HudUI` · `QtGuiUI`
+
+## BackgroundLayer
+
+`services/layers.py`
+
+The bottom of the stack: it MAKES the canvas, at the panel's size, rather than drawing onto one.  A canvas made first and then covered cost a whole panel-sized allocation per frame on a cast (~274 k instructions at 1600x720, measured) for pixels nobody saw.
+
+**You implement (2):**
+
+```python
+canvas(size: 'tuple[int, int]', renderer: 'Renderer') -> Any
+key() -> Hashable
+```
+
+**You inherit (1):** `draw`
+
+**Implementations (4):** `LivePicture` · `Picture` · `SolidColor` · `StillImage`
 
 ## BaseGlSurface
 
@@ -387,7 +428,7 @@ _enable(host: 'ModuleHost') -> None
 
 ## DataInstallRunner
 
-`core/ports.py`
+`core/ports/sending.py`
 
 Runs per-resolution data installs OFF the caller's thread.
 
@@ -400,24 +441,9 @@ submit(resolution: 'tuple[int, int]', variant: 'str' = '', mask_variant: 'str' =
 
 **Implementations (2):** `SyncDataInstallRunner` · `ThreadDataInstallRunner`
 
-## FilesPort
-
-`core/ports.py`
-
-The ``files`` capability: TRCC's data folder, and pictures.
-
-**You implement (2):**
-
-```python
-data_root() -> Path
-encode_png(frame: 'RawFrame') -> bytes
-```
-
-**Implementations (1):** `_Files`
-
 ## FrameSource
 
-`core/ports.py`
+`core/ports/modules.py`
 
 A panel's live picture -- its background, made by someone other than the App: a module's audio visual, a web stream.  The App takes the newest each tick, puts the theme's mask and metrics on top, and sends it.  A source keeps only its newest picture; ``latest`` raises ``CaptureNotReady`` for a passing gap and ``OSError`` once it has failed for good.  One per panel at a time (``MediaService.open_live``).
 
@@ -432,7 +458,7 @@ latest() -> RawFrame
 
 ## FramesPort
 
-`core/ports.py`
+`core/ports/modules.py`
 
 The ``frames`` capability: the pictures the LCD panels are sent.
 
@@ -447,7 +473,7 @@ watch(handler: 'Callable[[PanelPicture], None]') -> None
 
 ## GpuPort
 
-`core/ports.py`
+`core/ports/modules.py`
 
 The ``gpu`` capability: the graphics card.
 
@@ -462,7 +488,7 @@ surface() -> type[GlSurface] | None
 
 ## IdentifiedSource
 
-`core/ports.py`
+`core/ports/sensors.py`
 
 A sensor the OS can enumerate SEVERAL of, each one identifiable.
 
@@ -473,11 +499,26 @@ key() -> str
 name() -> str
 ```
 
-**Implementations (25):** `AdlGpu` · `AmdGpu` · `D3dkmtGpu` · `GpuSourceChain` · `HwinfoGpu` · `HwmonDisk` · `HwmonDram` · `HwmonFan` · `HwmonVoltage` · `IgclGpu` · `IntelGpu` · `LhmDisk` · `LhmGpu` · `MacosHidGpu` · `NouveauGpu` · `NvidiaGpu` · `PowermetricsGpu` · `PsutilBoardTemp` · `SmcFan` · `SmcGpu` · `SuperIoFan` · `SuperIoTemp` · `SysctlFan` · `WindowsDisk` · `WmiVideoControllerGpu`
+**Implementations (26):** `AdlGpu` · `AmdGpu` · `D3dkmtGpu` · `GpuSourceChain` · `HwinfoDram` · `HwinfoGpu` · `HwmonDisk` · `HwmonDram` · `HwmonFan` · `HwmonVoltage` · `IgclGpu` · `IntelGpu` · `LhmDisk` · `LhmGpu` · `MacosHidGpu` · `NouveauGpu` · `NvidiaGpu` · `PowermetricsGpu` · `PsutilBoardTemp` · `SmcFan` · `SmcGpu` · `SuperIoFan` · `SuperIoTemp` · `SysctlFan` · `WindowsDisk` · `WmiVideoControllerGpu`
+
+## Layer
+
+`services/layers.py`
+
+One thing drawn on a panel's upright canvas, over what is below it.
+
+**You implement (2):**
+
+```python
+draw(canvas: 'Any', renderer: 'Renderer') -> Any
+key() -> Hashable
+```
+
+**Implementations (9):** `Inset` · `LivePicture` · `Mask` · `Overlay` · `Picture` · `SolidColor` · `Spectrum` · `Split` · `StillImage`
 
 ## LedSource
 
-`core/ports.py`
+`core/ports/modules.py`
 
 Colours another program sends for a cooler's LEDs -- shown OVER the cooler's own mode while they arrive, and gone the moment they stop, the way WLED takes realtime colours (#160, #333).  A module registers one (``ModuleHost.lights``); the LED render asks it every tick.
 
@@ -492,7 +533,7 @@ live(key: 'str', count: 'int') -> list[tuple[int, int, int]] | None
 
 ## LightsPort
 
-`core/ports.py`
+`core/ports/modules.py`
 
 The ``lights`` capability: colours on a cooler's LEDs.
 
@@ -507,7 +548,7 @@ coolers() -> tuple[CoolerLights, ...]
 
 ## Module
 
-`core/ports.py`
+`core/ports/modules.py`
 
 One feature a user switches on or off on the Modules page -- in every UI, through ``SetModuleEnabled``.
 
@@ -524,7 +565,7 @@ _enable(host: 'ModuleHost') -> None
 
 ## PanelsPort
 
-`core/ports.py`
+`core/ports/modules.py`
 
 The ``panels`` capability: the LCD panels attached.
 
@@ -539,7 +580,7 @@ size(key: 'str') -> tuple[int, int] | None
 
 ## RgbHardware
 
-`core/ports.py`
+`core/ports/rgb.py`
 
 What Find reads to spot RGB controllers.
 
@@ -554,7 +595,7 @@ hid_interfaces() -> tuple[HidInterface, ...]
 
 ## SingleFileTheme
 
-`core/ports.py`
+`core/ports/content.py`
 
 A one-file theme directory being assembled — yielded by :meth:`ContentStore.single_file_theme`.
 
@@ -569,7 +610,7 @@ install(source: 'Path', filename: 'str') -> Path
 
 ## TlsIdentity
 
-`core/ports.py`
+`core/ports/diagnostics.py`
 
 Port for the LAN API's TLS files.  Concrete: ``CryptographyTls`` (``adapters/infra/tls.py``).
 
@@ -584,7 +625,7 @@ supplied(cert: 'Path', key: 'Path') -> TlsFiles
 
 ## VideoExportRunner
 
-`core/ports.py`
+`core/ports/sending.py`
 
 Encodes ``Theme.zt`` clips OFF the caller's thread.
 
@@ -629,7 +670,7 @@ read(offset: 'int', length: 'int') -> bytes
 
 ## AppService
 
-`core/ports.py`
+`core/ports/rgb.py`
 
 The App as this user's OS service -- when one is installed, the one owner of the App: a UI that finds no App starts it, rather than spawning one of its own in whatever terminal or editor launched the UI.
 
@@ -645,7 +686,7 @@ stop() -> bool
 
 ## BackgroundKind
 
-`core/ports.py`
+`core/ports/modules.py`
 
 A kind of panel background a module draws, as a theme names it: a background ref ``<prefix>/<id>`` whose folder holds its settings (``config.json``), not a picture.  The module registers one (``ModuleHost.add_background_kind``); themes load, save and restore it through here, never knowing what draws it.
 
@@ -656,6 +697,8 @@ play(key: 'str', payload: 'Mapping[str, Any]') -> Result
 resume(key: 'str') -> None
 snapshot(key: 'str') -> dict[str, Any] | None
 ```
+
+**You inherit (1):** `picture`
 
 **Implementations (1):** `VisualBackground`
 
@@ -695,7 +738,7 @@ _write_frame(frame: 'bytes') -> bool
 
 ## BoardTempSource
 
-`core/ports.py`
+`core/ports/sensors.py`
 
 One motherboard / super-I/O temperature input.
 
@@ -711,7 +754,7 @@ temp() -> float | None
 
 ## CommandBus
 
-`core/ports.py`
+`core/ports/sending.py`
 
 What every UI talks to: send a Command, observe the bus.
 
@@ -725,11 +768,11 @@ remote() -> bool
 
 **You inherit (1):** `on_app_gone`
 
-**Implementations (7):** `ApiUI` · `App` · `AppProxy` · `CliUI` · `DaemonUI` · `GuiUI` · `QtGuiUI`
+**Implementations (8):** `ApiUI` · `App` · `AppProxy` · `CliUI` · `DaemonUI` · `GuiUI` · `HudUI` · `QtGuiUI`
 
 ## Device
 
-`core/ports.py`
+`core/ports/device.py`
 
 A physical USB device we control.
 
@@ -755,7 +798,7 @@ send(payload: 'Any') -> bool
 
 ## DiskSource
 
-`core/ports.py`
+`core/ports/sensors.py`
 
 One storage device's thermal sensor (NVMe / SATA SSD / HDD).
 
@@ -771,7 +814,7 @@ temp() -> float | None
 
 ## DramSource
 
-`core/ports.py`
+`core/ports/sensors.py`
 
 One memory module's SPD-hub thermal sensor.
 
@@ -783,11 +826,11 @@ name() -> str
 temp() -> float | None
 ```
 
-**Implementations (1):** `HwmonDram`
+**Implementations (2):** `HwinfoDram` · `HwmonDram`
 
 ## FanSource
 
-`core/ports.py`
+`core/ports/sensors.py`
 
 One fan — may be role-mapped (cpu/gpu/sys1) or anonymous.
 
@@ -803,9 +846,25 @@ rpm() -> int | None
 
 **Implementations (4):** `HwmonFan` · `SmcFan` · `SuperIoFan` · `SysctlFan`
 
+## FilesPort
+
+`core/ports/modules.py`
+
+The ``files`` capability: TRCC's data folder, and pictures.
+
+**You implement (3):**
+
+```python
+data_root() -> Path
+encode_png(frame: 'RawFrame') -> bytes
+fit_png(png: 'bytes', size: 'tuple[int, int]') -> bytes
+```
+
+**Implementations (1):** `_Files`
+
 ## GpuSource
 
-`core/ports.py`
+`core/ports/sensors.py`
 
 One GPU — NVIDIA/AMD/Intel/Apple, discrete or integrated.
 
@@ -823,7 +882,7 @@ name() -> str
 
 ## HotplugMonitor
 
-`core/ports.py`
+`core/ports/platform.py`
 
 Background listener that pushes hardware events onto the EventBus.
 
@@ -839,7 +898,7 @@ stop() -> None
 
 ## IpcChannel
 
-`core/ports.py`
+`core/ports/platform.py`
 
 The channel every UI uses to reach the one App (``ipc.py``).
 
@@ -857,7 +916,7 @@ listen() -> Any
 
 ## ModuleDevices
 
-`core/ports.py`
+`core/ports/rgb.py`
 
 Letting this user reach an installed module's USB devices -- what its ``devices`` ask needs of the OS once the user accepted them.
 
@@ -873,7 +932,7 @@ revoke(key: 'str') -> None
 
 ## ModuleHost
 
-`core/ports.py`
+`core/ports/modules.py`
 
 What a module may do to the App -- and nothing more.
 
@@ -885,13 +944,13 @@ subscribe(event_type: 'type[_E]', handler: 'Callable[[_E], None]') -> None
 unsubscribe(event_type: 'type[_E]', handler: 'Callable[[_E], None]') -> None
 ```
 
-**You inherit (13):** `background` · `files` · `frames` · `gpu` · `hardware` · `lights` · `network` · `panels` · `password` · `readings` · `settings` · `sound` · `themes`
+**You inherit (15):** `background` · `files` · `frames` · `gpu` · `hardware` · `lights` · `metrics` · `network` · `overlay` · `panels` · `password` · `readings` · `settings` · `sound` · `themes`
 
 **Implementations (1):** `ModuleScope`
 
 ## RamAccess
 
-`core/ports.py`
+`core/ports/rgb.py`
 
 The opt-in grant that lets this user reach RGB memory's bus.
 
@@ -925,7 +984,7 @@ show(device: 'RgbMirrorDevice', colors: 'Sequence[tuple[int, int, int]]') -> Non
 
 ## SendScheduler
 
-`core/ports.py`
+`core/ports/sending.py`
 
 Drives :class:`SendTask` instances.  One impl per execution model.
 
@@ -941,7 +1000,7 @@ shutdown() -> None
 
 ## SoundInput
 
-`core/ports.py`
+`core/ports/modules.py`
 
 What an audio visual hears: the computer's sound, live.
 
@@ -957,7 +1016,7 @@ read(frames: 'int') -> bytes
 
 ## SoundPort
 
-`core/ports.py`
+`core/ports/modules.py`
 
 The ``sound`` capability: what the computer is playing.
 
@@ -973,7 +1032,7 @@ worker_thread() -> AbstractContextManager[None]
 
 ## VoltageSource
 
-`core/ports.py`
+`core/ports/sensors.py`
 
 One motherboard / super-I/O voltage input (#259).
 
@@ -1023,7 +1082,7 @@ _release() -> None
 
 ## BackgroundPort
 
-`core/ports.py`
+`core/ports/modules.py`
 
 The ``background`` capability: drawing a panel's background.
 
@@ -1059,7 +1118,7 @@ _send(cdb: 'bytes', data: 'bytes', timeout_ms: 'int') -> CdbResult
 
 ## CloudCatalog
 
-`core/ports.py`
+`core/ports/data.py`
 
 Port for the hosted cloud theme catalog.
 
@@ -1076,7 +1135,7 @@ list_themes(category: 'str' = 'all') -> list[CloudThemeEntry]
 
 ## GlSurface
 
-`core/ports.py`
+`core/ports/modules.py`
 
 An OpenGL context with nowhere on screen to draw: current on the thread that made it, until :meth:`close`.  Each OS names its kind (``Platform.GL_SURFACE``: EGL, WGL, CGL); a module draws on it through ``host.gpu`` and never imports one.
 
@@ -1093,7 +1152,7 @@ open() -> GlSurface
 
 ## HardwarePort
 
-`core/ports.py`
+`core/ports/modules.py`
 
 The ``hardware`` capability: lighting chips TRCC does not drive as a panel -- each reached through the OS, so a stand-in platform's scripted twin is all a test or a mock run touches.
 
@@ -1110,7 +1169,7 @@ substitute(cls: '_C') -> _C
 
 ## MemorySource
 
-`core/ports.py`
+`core/ports/sensors.py`
 
 System RAM.
 
@@ -1127,7 +1186,7 @@ used() -> float | None
 
 ## ModuleStore
 
-`core/ports.py`
+`core/ports/modules.py`
 
 The folder the user's installed modules live in, one folder each.
 
@@ -1142,28 +1201,28 @@ root() -> Path
 
 **Implementations (1):** `FolderModuleStore`
 
-## PackageManager
+## OverlayPort
 
-`core/ports.py`
+`core/ports/modules.py`
 
-What the OS's package manager can tell us about a missing tool.
+The ``overlay`` capability: drawing a transparent picture ON TOP of a panel's theme (background, mask and metrics), letting the theme show through where the picture's pixels are transparent.
 
 **You implement (4):**
 
 ```python
-install_argv(package: 'str') -> tuple[str, ...]
-installed(package: 'str') -> bool
-owns(path: 'str') -> str | None
-provides(path: 'str') -> str | None
+draws(key: 'str') -> bool
+end(key: 'str', keep_choice: 'bool' = False) -> None
+show(key: 'str', source: 'FrameSource', fps: 'float') -> None
+source(key: 'str') -> FrameSource | None
 ```
 
-**Implementations (3):** `NoPackageManager` · `Pacman` · `Rpm`
+**Implementations (1):** `_Overlay`
 
 ## PaintedVisual
 
 `modules/visualizer/adapters/_painted.py`
 
-A frame painted over ``BACKGROUND``, the picture's fire behind it.
+A frame painted over ``BACKGROUND``, the picture's fire behind it -- or, ``TRANSPARENT``, over nothing: an RGBA frame whose unpainted pixels let a theme show through where a theme places it (Module Picture).  As the panel's background those pixels show black, as ``BACKGROUND`` does. A transparent visual has no fire: the flames are an opaque layer.
 
 **You implement (4):**
 
@@ -1176,11 +1235,11 @@ feed(pcm: 'bytes') -> None
 
 **You inherit (3):** `close` · `open` · `render`
 
-**Implementations (13):** `CavalierBars` · `CavalierBarsCircle` · `CavalierLevels` · `CavalierLevelsCircle` · `CavalierParticles` · `CavalierParticlesCircle` · `CavalierSpine` · `CavalierSpineCircle` · `CavalierSplitter` · `CavalierVisual` · `CavalierWave` · `CavalierWaveCircle` · `SpikeCircle`
+**Implementations (14):** `CavalierBars` · `CavalierBarsCircle` · `CavalierLevels` · `CavalierLevelsCircle` · `CavalierParticles` · `CavalierParticlesCircle` · `CavalierSpine` · `CavalierSpineCircle` · `CavalierSplitter` · `CavalierVisual` · `CavalierWave` · `CavalierWaveCircle` · `LedBars` · `SpikeCircle`
 
 ## Paths
 
-`core/ports.py`
+`core/ports/paths.py`
 
 Filesystem locations.  Each OS resolves these differently.
 
@@ -1201,7 +1260,7 @@ user_content_dir() -> Path
 
 ## SendTask
 
-`core/ports.py`
+`core/ports/sending.py`
 
 One unit of work a :class:`SendScheduler` drives on its own cadence.
 
@@ -1216,11 +1275,11 @@ wake() -> None
 
 **You inherit (1):** `runs_on_caller`
 
-**Implementations (5):** `DeviceSender` · `GameModeTask` · `ReconnectWatcher` · `SlideshowDriver` · `SourceDriver`
+**Implementations (7):** `DeviceSender` · `GameModeTask` · `InsetDriver` · `OverlayDriver` · `ReconnectWatcher` · `SlideshowDriver` · `SourceDriver`
 
 ## SmBus
 
-`core/ports.py`
+`core/ports/rgb.py`
 
 One SMBus: byte reads and writes, and block writes, to one address.
 
@@ -1234,6 +1293,25 @@ write_byte_data(address: 'int', register: 'int', value: 'int') -> None
 ```
 
 **Implementations (1):** `LinuxSmBus`
+
+## _InTerminal
+
+`adapters/system/_packages.py`
+
+What every manager shares: running steps it was handed, in the user's terminal (``_elevate.run_steps``) -- written once, not per manager.
+
+**You implement (4):**
+
+```python
+install_argv(package: 'str') -> tuple[str, ...]
+installed(package: 'str') -> bool
+owns(path: 'str') -> str | None
+provides(path: 'str') -> str | None
+```
+
+**You inherit (3):** `page` · `remove_line` · `run`
+
+**Implementations (4):** `NoPackageManager` · `Pacman` · `Rpm` · `RpmOstree`
 
 ## BaseVisual
 
@@ -1251,11 +1329,11 @@ open(spec: 'VisualSpec') -> None
 render() -> RawFrame
 ```
 
-**Implementations (16):** `CavalierBars` · `CavalierBarsCircle` · `CavalierLevels` · `CavalierLevelsCircle` · `CavalierParticles` · `CavalierParticlesCircle` · `CavalierSpine` · `CavalierSpineCircle` · `CavalierSplitter` · `CavalierVisual` · `CavalierWave` · `CavalierWaveCircle` · `KarmaViz` · `MilkdropVisual` · `SpikeCircle` · `TrccPipes`
+**Implementations (17):** `CavalierBars` · `CavalierBarsCircle` · `CavalierLevels` · `CavalierLevelsCircle` · `CavalierParticles` · `CavalierParticlesCircle` · `CavalierSpine` · `CavalierSpineCircle` · `CavalierSplitter` · `CavalierVisual` · `CavalierWave` · `CavalierWaveCircle` · `KarmaViz` · `LedBars` · `MilkdropVisual` · `SpikeCircle` · `TrccPipes`
 
 ## BulkTransport
 
-`core/ports.py`
+`core/ports/transports.py`
 
 Abstract USB bulk/interrupt transport.  One per open device handle.
 
@@ -1309,6 +1387,24 @@ render() -> RawFrame
 
 **Implementations (2):** `KarmaViz` · `TrccPipes`
 
+## PreviewRun
+
+`core/ports/video.py`
+
+One run of the trimmer's preview: the :class:`VideoTool` writing a clip's frames -- composed as the export encodes them, shrunk into the preview box -- in the background, as the C#'s ``UCVideoCut`` does (``UCVideoCut.cs:1507-1537``).
+
+**You implement (5):**
+
+```python
+close() -> None
+ended() -> bool
+error() -> str
+exit_code() -> int | None
+frame(index: 'int') -> bytes | None
+```
+
+**Implementations (1):** `FfmpegPreview`
+
 ## RamLights
 
 `modules/rgb/core/ports.py`
@@ -1329,7 +1425,7 @@ show(device: 'RgbMirrorDevice', colors: 'Sequence[tuple[int, int, int]]') -> Non
 
 ## ScsiTransport
 
-`core/ports.py`
+`core/ports/transports.py`
 
 Abstract SCSI transport.  One per open device handle.
 
@@ -1347,7 +1443,7 @@ send_cdb(cdb: 'bytes', data: 'bytes', timeout_ms: 'int' = 5000) -> bool
 
 ## SettingsPort
 
-`core/ports.py`
+`core/ports/modules.py`
 
 The ``settings`` capability: the module's own saved settings.
 
@@ -1381,6 +1477,24 @@ name(chip_id: 'int') -> str | None
 
 **Implementations (3):** `Ite` · `Nct668x` · `Nuvoton`
 
+## VideoDecode
+
+`core/ports/video.py`
+
+A decode the :class:`VideoTool` is running on its own thread, filling the frames it was handed (#264: playback starts on the first frames, the rest arrives behind).  A decode that fails partway keeps what it decoded; one that fails before any frame leaves :attr:`error` for the caller.
+
+**You implement (5):**
+
+```python
+cancel() -> None
+done() -> bool
+error() -> str
+wait_done(timeout: 'float | None' = None) -> bool
+wait_for(frames: 'int', timeout: 'float') -> int
+```
+
+**Implementations (1):** `FfmpegDecode`
+
 ## VisualEngine
 
 `modules/visualizer/core/ports.py`
@@ -1397,11 +1511,11 @@ open(spec: 'VisualSpec') -> None
 render() -> RawFrame
 ```
 
-**Implementations (16):** `CavalierBars` · `CavalierBarsCircle` · `CavalierLevels` · `CavalierLevelsCircle` · `CavalierParticles` · `CavalierParticlesCircle` · `CavalierSpine` · `CavalierSpineCircle` · `CavalierSplitter` · `CavalierVisual` · `CavalierWave` · `CavalierWaveCircle` · `KarmaViz` · `MilkdropVisual` · `SpikeCircle` · `TrccPipes`
+**Implementations (17):** `CavalierBars` · `CavalierBarsCircle` · `CavalierLevels` · `CavalierLevelsCircle` · `CavalierParticles` · `CavalierParticlesCircle` · `CavalierSpine` · `CavalierSpineCircle` · `CavalierSplitter` · `CavalierVisual` · `CavalierWave` · `CavalierWaveCircle` · `KarmaViz` · `LedBars` · `MilkdropVisual` · `SpikeCircle` · `TrccPipes`
 
 ## AutostartManager
 
-`core/ports.py`
+`core/ports/platform.py`
 
 Start-with-the-computer, per OS.
 
@@ -1420,7 +1534,7 @@ refresh() -> None
 
 ## Diagnostics
 
-`core/ports.py`
+`core/ports/diagnostics.py`
 
 Port for system diagnostics.  Concrete: ``DiagnosticsAdapter`` (``adapters/diagnostics/adapter.py``).
 
@@ -1437,6 +1551,47 @@ write_debug_report(rendered: 'str', path: 'Path') -> Path
 ```
 
 **Implementations (1):** `DiagnosticsAdapter`
+
+## PackageManager
+
+`core/ports/platform.py`
+
+What the OS's package manager can tell us about a missing tool.
+
+**You implement (7):**
+
+```python
+install_argv(package: 'str') -> tuple[str, ...]
+installed(package: 'str') -> bool
+owns(path: 'str') -> str | None
+page(package: 'str') -> str
+provides(path: 'str') -> str | None
+remove_line(package: 'str') -> str
+run(steps: 'tuple[tuple[str, ...], ...]') -> int
+```
+
+**Implementations (4):** `NoPackageManager` · `Pacman` · `Rpm` · `RpmOstree`
+
+## VideoTool
+
+`core/ports/video.py`
+
+The tool TRCC hands video work to: today the ``ffmpeg`` and ``ffprobe`` programs (``adapters/media/ffmpeg.py``), injected into the App as the renderer is.  Services ask it; none runs a program itself.  It grows one capability per increment of the port: probe, decode, stream, the export's frames, the cloud tiles and the trimmer's preview.
+
+**You implement (8):**
+
+```python
+decode(request: 'VideoDecodeRequest', frames: 'list[bytes]', on_done: 'Callable[[], None]', on_error: 'Callable[[str], None] | None' = None) -> VideoDecode
+extract_frames(request: 'VideoExportRequest', out_dir: 'Path') -> None
+lacks_decoders(codecs: 'tuple[str, ...]') -> tuple[str, ...]
+preview(request: 'VideoExportRequest', box: 'tuple[int, int]', source_wh: 'tuple[int, int]', still: 'bool') -> PreviewRun | None
+probe(path: 'Path') -> VideoProbe
+still(video: 'Path', png: 'Path') -> bool
+stream(url: 'str', size: 'tuple[int, int]', fps: 'int') -> FrameSource
+tile_gif(video: 'Path', gif: 'Path') -> bool
+```
+
+**Implementations (1):** `FfmpegTool`
 
 ## RgbSkin
 
@@ -1460,29 +1615,53 @@ send(plan: 'ApplyPlan') -> Command[Any]
 
 **Implementations (2):** `QtRgbSkin` · `UCRgbSkin`
 
+## FeedServices
+
+`core/ports/modules.py`
+
+The App's side of what flows between a module and the App while it runs: the events it hears and tells, the panels' pictures it watches, the readings it reads and adds, the colours it lights the coolers with.
+
+**You implement (11):**
+
+```python
+add_led_source(module: 'str', source: 'LedSource') -> None
+latest_readings() -> Mapping[str, float] | None
+led_coolers() -> tuple[CoolerLights, ...]
+publish(event: 'Event') -> None
+publish_metric(module: 'str', metric: 'ModuleMetric', value: 'float | None') -> None
+remove_led_source(module: 'str') -> None
+subscribe(event_type: 'type[_E]', handler: 'Callable[[_E], None]') -> None
+unsubscribe(event_type: 'type[_E]', handler: 'Callable[[_E], None]') -> None
+unwatch_frames(handler: 'Callable[[PanelPicture], None]') -> None
+watch_frames(handler: 'Callable[[PanelPicture], None]') -> None
+withdraw_metrics(module: 'str') -> None
+```
+
+**Implementations (1):** `ModuleFeeds`
+
 ## SensorEnumerator
 
-`core/ports.py`
+`core/ports/sensors.py`
 
 OS-level sensor root.  Each OS has one implementation.
 
 **You implement (11):**
 
 ```python
+_discover() -> list[SensorReading]
+_read_all() -> dict[str, float]
+_read_one(sensor_id: 'str') -> float | None
 cpu() -> CpuSource
-discover() -> list[SensorReading]
 disks() -> list[DiskSource]
 fans() -> list[FanSource]
 gpus() -> list[GpuSource]
 memory() -> MemorySource
-read_all() -> dict[str, float]
-read_one(sensor_id: 'str') -> float | None
 start_polling(interval_s: 'float' = 2.0, on_sweep: 'Callable[[], None] | None' = None) -> None
 stop_polling() -> None
 unsupported() -> frozenset[str]
 ```
 
-**You inherit (8):** `fan_slots` · `preferred_disk` · `primary_gpu` · `set_fan_slot_pins` · `set_interval` · `set_preferred_disk` · `set_preferred_gpu` · `snapshot`
+**You inherit (13):** `add_reading` · `discover` · `fan_slots` · `preferred_disk` · `primary_gpu` · `read_all` · `read_one` · `set_fan_slot_pins` · `set_interval` · `set_preferred_disk` · `set_preferred_gpu` · `snapshot` · `withdraw_readings`
 
 **Implementations (1):** `BaselineSensors`
 
@@ -1513,13 +1692,40 @@ setup(dry_run: 'bool' = False) -> int
 
 **Implementations (8):** `BsdOS` · `FreeBsdOS` · `GenericBsd` · `LinuxOS` · `MacOSPlatform` · `NetBsdOS` · `OpenBsdOS` · `WindowsPlatform`
 
+## DrawingServices
+
+`core/ports/modules.py`
+
+The App's side of what a module draws on a panel -- its background, the box over a theme, a theme's module element -- and of the background kinds themes play through it.  ``ModuleScope``'s panels and background ports, and its switch-off, call these.
+
+**You implement (14):**
+
+```python
+add_background_kind(module: 'str', kind: 'BackgroundKind') -> None
+draws(module: 'str', key: 'str') -> bool
+end_overlay(key: 'str', keep_choice: 'bool' = False) -> None
+end_source(key: 'str', keep_choice: 'bool' = False, module: 'str | None' = None) -> None
+overlay_source(key: 'str') -> FrameSource | None
+panel_keys() -> tuple[str, ...]
+panel_overlay(key: 'str') -> str | None
+panel_size(key: 'str', module: 'str | None' = None) -> tuple[int, int] | None
+panel_source(key: 'str') -> str | None
+remove_background_kind(prefix: 'str') -> None
+resume_backgrounds(module: 'str') -> None
+show_overlay(module: 'str', key: 'str', source: 'FrameSource', fps: 'float') -> None
+show_source(module: 'str', key: 'str', source: 'FrameSource', fps: 'float') -> None
+source(key: 'str', module: 'str | None' = None) -> FrameSource | None
+```
+
+**Implementations (1):** `PanelDrawing`
+
 ## Renderer
 
-`core/ports.py`
+`core/ports/render.py`
 
 Rendering backend.  Concrete: QtRenderer (adapters/render/qt.py).
 
-**You implement (13):**
+**You implement (14):**
 
 ```python
 apply_brightness(surface: 'Any', percent: 'int') -> Any
@@ -1530,6 +1736,7 @@ draw_text(surface: 'Any', x: 'int', y: 'int', text: 'str', color: 'str', size: '
 encode_jpeg(surface: 'Any', quality: 'int' = 95, max_size: 'int' = 0) -> bytes
 encode_rgb565(surface: 'Any', byte_order: 'str' = '>') -> bytes
 from_raw_rgb24(frame: 'RawFrame') -> Any
+from_raw_rgba(frame: 'RawFrame') -> Any
 open_image(path: 'Path') -> Any
 resize(surface: 'Any', width: 'int', height: 'int') -> Any
 rotate(surface: 'Any', degrees: 'int') -> Any
@@ -1537,13 +1744,44 @@ surface_nbytes(surface: 'Any') -> int
 surface_size(surface: 'Any') -> tuple[int, int]
 ```
 
-**You inherit (9):** `bg_fit` · `build_frame` · `draw_spectrum` · `encode_payload` · `encode_png` · `fill_rect` · `get_pixels_rgb` · `list_fonts` · `raw_argb32`
+**You inherit (10):** `bg_fit` · `build_frame` · `draw_spectrum` · `encode_payload` · `encode_png` · `fill_rect` · `from_raw` · `get_pixels_rgb` · `list_fonts` · `raw_argb32`
 
 **Implementations (1):** `QtRenderer`
 
+## ResourceServices
+
+`core/ports/modules.py`
+
+The App's side of what a module may borrow: its saved settings and the user's preferences, the sound input, the GPU, files and pictures, lighting hardware, the memory password, the network.  None of it changes what a panel shows.
+
+**You implement (18):**
+
+```python
+data_root() -> Path
+encode_png(frame: 'RawFrame') -> bytes
+fetch(url: 'str', allow: 'Callable[[str], bool]') -> bytes
+fit_png(png: 'bytes', size: 'tuple[int, int]') -> bytes
+gl_surface() -> type[GlSurface] | None
+hardware_ids() -> RgbHardware
+memory_access() -> RamAccess
+module_settings(module: 'str') -> dict[str, Any]
+open_hid(vid: 'int', pid: 'int', report_id: 'int') -> Transport
+panel_settings(module: 'str', key: 'str') -> dict[str, Any]
+preferences() -> Preferences
+save_module_settings(module: 'str', data: 'Mapping[str, Any]') -> None
+save_panel_settings(module: 'str', key: 'str', data: 'Mapping[str, Any]') -> None
+smbuses() -> tuple[SmBus, ...]
+sound_input() -> SoundInput
+sound_problem() -> str
+substitute(cls: '_C') -> _C
+worker_thread() -> AbstractContextManager[None]
+```
+
+**Implementations (1):** `ModuleResources`
+
 ## Platform
 
-`core/ports.py`
+`core/ports/platform.py`
 
 OS abstraction.  DI'd into App at startup.
 
@@ -1585,17 +1823,17 @@ usb_power_state(vid: 'int', pid: 'int', unit: 'str' = '') -> UsbPowerState | Non
 worker_thread_context() -> AbstractContextManager[None]
 ```
 
-**You inherit (9):** `adopt_session` · `hard_exit` · `module_devices` · `ram_access` · `replace_process` · `rgb_hardware` · `smbuses` · `sound_input` · `substitute`
+**You inherit (11):** `adopt_session` · `full_ffmpeg_hint` · `hard_exit` · `install_full_ffmpeg` · `module_devices` · `ram_access` · `replace_process` · `rgb_hardware` · `smbuses` · `sound_input` · `substitute`
 
 **Implementations (8):** `BsdOS` · `FreeBsdOS` · `GenericBsd` · `LinuxOS` · `MacOSPlatform` · `NetBsdOS` · `OpenBsdOS` · `WindowsPlatform`
 
 ## ContentStore
 
-`core/ports.py`
+`core/ports/content.py`
 
 Where themes, masks, backgrounds and capture configs are kept.
 
-**You implement (32):**
+**You implement (34):**
 
 ```python
 background_config(ref: 'str') -> dict[str, Any] | None
@@ -1615,6 +1853,7 @@ mask_path(theme: 'Theme') -> Path | None
 media_player_uri(theme: 'Theme') -> str | None
 module_background(theme: 'Theme') -> tuple[str, str, dict[str, Any]] | None
 move_theme(theme_dir: 'Path', into: 'Path') -> Path
+overlay_elements(path: 'Path') -> builtins.list[dict]
 preview_path(theme: 'Theme') -> Path | None
 resolve_ref(ref: 'str') -> Path | None
 screencast_region(theme: 'Theme') -> tuple[int, int, int, int, bool] | None
@@ -1628,57 +1867,10 @@ store_screencast(region: 'tuple[int, int, int, int, bool]') -> str
 tile_path(theme_dir: 'Path') -> Path | None
 user_theme_folders() -> builtins.list[Path]
 video_path(theme: 'Theme') -> Path | None
+write_background(theme_dir: 'Path', png: 'bytes') -> Path
 write_manifest(theme_dir: 'Path', manifest: 'dict') -> Path
 write_preview(theme_dir: 'Path', png: 'bytes') -> Path
 ```
 
 **Implementations (1):** `FileContentStore`
-
-## ModuleServices
-
-`core/ports.py`
-
-The App's side of every :class:`ModuleHost`: the same calls, each told which module is asking where it matters.  ``ModuleScope`` binds the key, checks the capability, and takes back on switch-off what the module still holds.  The App implements it; a test passes a fake.
-
-**You implement (35):**
-
-```python
-add_background_kind(module: 'str', kind: 'BackgroundKind') -> None
-add_led_source(module: 'str', source: 'LedSource') -> None
-data_root() -> Path
-encode_png(frame: 'RawFrame') -> bytes
-end_source(key: 'str', keep_choice: 'bool' = False) -> None
-fetch(url: 'str', allow: 'Callable[[str], bool]') -> bytes
-gl_surface() -> type[GlSurface] | None
-hardware_ids() -> RgbHardware
-latest_readings() -> Mapping[str, float] | None
-led_coolers() -> tuple[CoolerLights, ...]
-memory_access() -> RamAccess
-module_settings(module: 'str') -> dict[str, Any]
-open_hid(vid: 'int', pid: 'int', report_id: 'int') -> Transport
-panel_keys() -> tuple[str, ...]
-panel_settings(module: 'str', key: 'str') -> dict[str, Any]
-panel_size(key: 'str') -> tuple[int, int] | None
-panel_source(key: 'str') -> str | None
-preferences() -> Preferences
-publish(event: 'Event') -> None
-remove_background_kind(prefix: 'str') -> None
-remove_led_source(module: 'str') -> None
-resume_backgrounds(module: 'str') -> None
-save_module_settings(module: 'str', data: 'Mapping[str, Any]') -> None
-save_panel_settings(module: 'str', key: 'str', data: 'Mapping[str, Any]') -> None
-show_source(module: 'str', key: 'str', source: 'FrameSource', fps: 'float') -> None
-smbuses() -> tuple[SmBus, ...]
-sound_input() -> SoundInput
-sound_problem() -> str
-source(key: 'str') -> FrameSource | None
-subscribe(event_type: 'type[_E]', handler: 'Callable[[_E], None]') -> None
-substitute(cls: '_C') -> _C
-unsubscribe(event_type: 'type[_E]', handler: 'Callable[[_E], None]') -> None
-unwatch_frames(handler: 'Callable[[PanelPicture], None]') -> None
-watch_frames(handler: 'Callable[[PanelPicture], None]') -> None
-worker_thread() -> AbstractContextManager[None]
-```
-
-**Implementations (1):** `App`
 

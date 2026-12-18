@@ -17,6 +17,7 @@ with the divergence otherwise.
 """
 from __future__ import annotations
 
+from trcc.adapters.media.ffmpeg import FfmpegTool
 import sys
 import tempfile
 from pathlib import Path
@@ -103,7 +104,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         base = Path(td)
         renderer = QtRenderer()
-        media = MediaService()
+        media = MediaService(video_tool=FfmpegTool())
         themes = FileContentStore()
         overlay = OverlayService(renderer)
         settings = Settings(FakePaths(base))
@@ -144,7 +145,8 @@ def main() -> int:
 
         # Cloud-override mp4 path (file doesn't have to exist — we
         # populate the playback manually below).
-        settings.set_background_path(info.key, str(base / "fake_cloud.mp4"))
+        from trcc.core.models import VideoBackground
+        settings.set_background(info.key, VideoBackground(str(base / "fake_cloud.mp4")))
         # Brightness 100 = no-op; overlay disabled.
 
         # Build the 3-frame fake playback: red / green / blue.
@@ -156,7 +158,6 @@ def main() -> int:
         playback = Playback(
             frames=[_make_raw_frame(c) for c in expected],
             fps=15,
-            loop=True,
         )
         media._playbacks[info.key] = playback
 

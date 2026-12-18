@@ -29,7 +29,6 @@ from trcc.adapters.diagnostics.health import (
     check_gpu_sensors,
     check_log_writable,
     check_python_version,
-    package_install_hint,
     run_health_checks,
 )
 from trcc.adapters.infra.logging import (
@@ -44,6 +43,7 @@ from trcc.adapters.infra.logging import (
     tail_log,
     tail_log_actions,
 )
+from trcc.adapters.media.ffmpeg import FfmpegTool
 from trcc.core.logs import PER_FRAME_ROOT, TRACE, levels_for, per_frame, trace
 
 # =========================================================================
@@ -1515,14 +1515,6 @@ def test_gpu_reader_state_uses_the_injected_reader(fake_platform) -> None:
     assert (state.reader_installed, state.initialized) == (True, True)
 
 
-def test_package_install_hint_returns_a_string() -> None:
-    """Hint never crashes — even when no package manager is detected,
-    it returns the generic 'install via your package manager' fallback."""
-    hint = package_install_hint("ffmpeg")
-    assert isinstance(hint, str)
-    assert "ffmpeg" in hint
-
-
 # =========================================================================
 # Doctor
 # =========================================================================
@@ -2100,7 +2092,7 @@ def _frame_path_rates(tmp_path: Path, *, starve_cache: bool,
 
     renderer = QtRenderer()
     paths = FakePaths(tmp_path)
-    media = MediaService()
+    media = MediaService(video_tool=FfmpegTool())
     key = "0402:3922"
     if starve_cache:
         media._playbacks[key] = Playback(
@@ -2294,12 +2286,12 @@ def _tick_path_rates(tmp_path: Path, *, frames: int = 30) -> _TickRun:
     # Force every submit to block until THIS frame is written -- see the
     # docstring: without it the denominator counts frames that never reached
     # the wire.
-    real_send = app.send
+    real_send = app.senders.send
 
     def sync_send(key: str, payload: Any, *, wait: bool = False) -> bool:
         return real_send(key, payload, wait=True)
 
-    app.send = sync_send
+    app.senders.send = sync_send
 
     def tick_once() -> None:
         """Exactly what ``LCDHandler._on_video_tick`` does for an active UI."""
@@ -2373,12 +2365,12 @@ def _cast_path_rates(tmp_path: Path, *, frames: int = 30) -> _TickRun:
     # What StartScreencast stores; starting one would also start the App's own
     # capture driver ticking beside this loop.
     app.settings.set_screencast_region(key, (0, 0, 320, 320, False))
-    real_send = app.send
+    real_send = app.senders.send
 
     def sync_send(key: str, payload: Any, *, wait: bool = False) -> bool:
         return real_send(key, payload, wait=True)
 
-    app.send = sync_send
+    app.senders.send = sync_send
 
     def cast_once() -> None:
         assert app.dispatch(CaptureSourceFrame(key=key, kind=PanelSource.SCREENCAST)).ok
@@ -2610,12 +2602,12 @@ def _sensor_tick_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
                     for v in (0xFF000000, 0xFF404040, 0xFF808080)],
             fps=_TICK_FPS,
         )
-    real_send = app.send
+    real_send = app.senders.send
 
     def sync_send(key: str, payload: Any, *, wait: bool = False) -> bool:
         return real_send(key, payload, wait=True)
 
-    app.send = sync_send
+    app.senders.send = sync_send
     sensors: Any = platform.sensors()
 
     def sensor_update() -> None:
@@ -2811,12 +2803,12 @@ def _wire_tick_rates(tmp_path: Path, spec: dict[str, Any], *,
         frames=[_encoded_frame(v) for v in (0xFF000000, 0xFF404040, 0xFF808080)],
         fps=_TICK_FPS,
     )
-    real_send = app.send
+    real_send = app.senders.send
 
     def sync_send(key: str, payload: Any, *, wait: bool = False) -> bool:
         return real_send(key, payload, wait=True)
 
-    app.send = sync_send
+    app.senders.send = sync_send
     transport: Any = app.devices[key]._transport
 
     def wire_writes() -> int:
@@ -2936,12 +2928,12 @@ def _led_tick_rates(tmp_path: Path, pm: int, state: str, *,
 
     # One wire write set per tick, as _tick_path_rates does for the LCD:
     # asynchronous sends supersede each other and would undercount.
-    real_send = app.send
+    real_send = app.senders.send
 
     def sync_send(key: str, payload: Any, *, wait: bool = False) -> bool:
         return real_send(key, payload, wait=True)
 
-    app.send = sync_send
+    app.senders.send = sync_send
 
     for _ in range(5):          # warm-up: first-tick lines are one-shot
         app.led_animation_loop.tick()
@@ -3327,7 +3319,7 @@ def _log_calls(fn: ast.AST) -> list[tuple[int, str, bool]]:
 
 
 def _role_port_members() -> frozenset[str]:
-    """The role ports' DECLARED member names, read from ``core/ports.py``.
+    """The role ports' DECLARED member names, read from ``core/ports/sensors.py``.
 
     These and only these are per-tick BY CONSTRUCTION: ``_poll_once`` calls
     every one of them on every source, every tick.  A role implementation's
@@ -3348,16 +3340,20 @@ def _role_port_members() -> frozenset[str]:
     with whether the port left it abstract.
     """
     tree = ast.parse(
-        (_SRC / "core" / "ports.py").read_text(encoding="utf-8"))
+        (_SRC / "core" / "ports" / "sensors.py").read_text(encoding="utf-8"))
     owners = _ROLE_PORTS | {"IdentifiedSource"}
     names: set[str] = set()
+    found: set[str] = set()
     for node in ast.walk(tree):
         if not (isinstance(node, ast.ClassDef) and node.name in owners):
             continue
+        found.add(node.name)
         names |= {fn.name for fn in node.body
                   if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
                   and not fn.name.startswith("_")}
-    assert names, "no role members found — ports.py shape changed"
+    # Every owner, not merely some: a role port moved out of this file would
+    # otherwise narrow the set silently -- the failure described above.
+    assert found == owners, f"role ports not in sensors.py: {sorted(owners - found)}"
     return frozenset(names)
 
 
@@ -3531,12 +3527,12 @@ _ENUMERATOR_LOGGERS: dict[str, frozenset[str]] = {
     "gpus": frozenset({"frame_log"}),
     "fans": frozenset({"frame_log"}),
     "disks": frozenset({"frame_log"}),
-    "read_all": frozenset({"frame_log"}),
+    "_read_all": frozenset({"frame_log"}),
     "_refresh_if_stale": frozenset({"frame_log"}),
     "_gpu_prefixes": frozenset({"frame_log"}),        # every poll, every GPU
     # Per-tick too, and NOT one-shot: qtgui's SensorPickerWidget dispatches
     # ReadSensors() on a 2-second QTimer.
-    "discover": frozenset({"frame_log"}),
+    "_discover": frozenset({"frame_log"}),
     # Both, by design: the entry/value line is per-tick (frame), the
     # first-failure warning is the diagnostic a reporter needs (ordinary).
     "_read": frozenset({"frame_log", "log"}),
@@ -3570,10 +3566,11 @@ _ENUMERATOR_LOGGERS: dict[str, frozenset[str]] = {
     # rate.  (``set_interval`` itself is concrete ON THE PORT and so is not a
     # member of this class — this record covers the override only.)
     "_interval_changed": frozenset({"log"}),
-    # DEAD, not lifecycle — recorded as such so the disposition is not lost:
-    # abstract on the port, one implementation, ZERO callers in src/.  Retire
-    # it, or wire the single-sensor Query it implies; do not quietly classify.
-    "read_one": frozenset({"log"}),
+    # The OS half of ``read_one`` (the port merges module readings over it,
+    # 2026-11-05).  Recorded DEAD on 2026-09-01 -- zero callers then; one now:
+    # ``TickGameMode`` reads its row this way before the first sweep only
+    # (``device.py``), so it stays on the ordinary logger.
+    "_read_one": frozenset({"log"}),
     # An empty extension hook called EVERY TICK from _poll_once.  A stub today,
     # so the ratchet exempts it and it logs nothing.  The moment an OS
     # overrides it, THE RULE demands a line and this entry says which logger.
@@ -3642,7 +3639,7 @@ def test_enumerator_members_use_their_recorded_logger() -> None:
 # can reach:
 #
 #   * ``_store``                -- a module-level FUNCTION (53 of the 57)
-#   * ``primary_gpu``           -- inherited, and DEFINED in ``core/ports.py``
+#   * ``primary_gpu``           -- inherited, and DEFINED in ``core/ports/sensors.py``
 #   * ``ComputedIo._poll_disk`` -- a collaborator with no port relationship
 #   * ``ComputedIo._poll_net``  -- the same
 #
@@ -4048,7 +4045,7 @@ def test_a_per_frame_info_line_is_silenced_too(tmp_path: Path) -> None:
 def test_handshake_scrape_returns_the_most_recent_across_a_rotation(
     tmp_path: Path,
 ) -> None:
-    """`_scrape_handshake_lines` keeps the LAST matches it appends, so it is
+    """`_scrape_connect_lines` keeps the LAST matches it appends, so it is
     correct only because `log_chain` yields OLDEST first.
 
     Nothing linked those two facts.  `log_chain` returning "most recent first"
@@ -4061,7 +4058,7 @@ def test_handshake_scrape_returns_the_most_recent_across_a_rotation(
     the oldest line in a session, so it is the FIRST thing a rollover moves out
     of the live file.
     """
-    from trcc.adapters.diagnostics.debug_report import _scrape_handshake_lines
+    from trcc.adapters.diagnostics.debug_report import _scrape_connect_lines
 
     live = tmp_path / "trcc.log"
     # Higher suffix == older, and the live file closes the chain.
@@ -4074,25 +4071,92 @@ def test_handshake_scrape_returns_the_most_recent_across_a_rotation(
     # A sidecar sharing the prefix must not be read as a segment.
     (tmp_path / "trcc.log.lock").write_text("", encoding="utf-8")
 
-    every = _scrape_handshake_lines(live, keep=10)
+    every = _scrape_connect_lines(live, keep=10)
     assert [ln.split("PM=")[1] for ln in every] == ["1 oldest", "2 middle",
                                                     "3 newest"], (
         "the chain must be read oldest-first so the newest handshake lands last")
 
-    assert "3 newest" in _scrape_handshake_lines(live, keep=1)[0], (
+    assert "3 newest" in _scrape_connect_lines(live, keep=1)[0], (
         "keep=1 must retain the MOST RECENT handshake, not the oldest")
 
 
 def test_handshake_scrape_survives_an_unreadable_segment(tmp_path: Path) -> None:
     """One bad segment must not lose the rest — a report from a broken install
     is exactly when this runs."""
-    from trcc.adapters.diagnostics.debug_report import _scrape_handshake_lines
+    from trcc.adapters.diagnostics.debug_report import _scrape_connect_lines
 
     live = tmp_path / "trcc.log"
     (tmp_path / "trcc.log.1").mkdir()          # a directory where a file belongs
     live.write_text("HidLcd handshake OK: PM=9\n", encoding="utf-8")
 
-    assert len(_scrape_handshake_lines(live)) == 1
+    assert len(_scrape_connect_lines(live)) == 1
+
+
+def test_the_report_keeps_how_a_quirked_panel_was_reached(tmp_path: Path) -> None:
+    """The report must carry the connect PATH, not only "handshake OK" (#343).
+
+    A firmware-4.07 panel's report said "handshake OK" and nothing about how
+    the App reached it -- the attach, the transport, the streaming probe had
+    all scrolled out of the tail -- so a blank panel could not be told from a
+    working one with the same bytes.  Round trip: a real App connects the 4.07
+    panel on the mock, logging at what a user runs, and the scrape must hand
+    back the path in order.  MUTATION CHECK: cut ``_CONNECT_LOG_MARKERS`` back
+    to ``("handshake OK",)`` -> fails, the attach and probe lines are gone.
+    """
+    from trcc.adapters.diagnostics.debug_report import _scrape_connect_lines
+    from trcc.app import App
+    from trcc.core.commands import ConnectDevice
+
+    from .mock_platform import MockPlatform
+
+    ladder = levels_for(0)
+    log_file = tmp_path / "trcc.log"
+    configure_logging(log_file, level=ladder.file,
+                      stderr_level=logging.CRITICAL, per_frame=ladder.per_frame)
+    spec = {"type": "lcd", "vid": "0416", "pid": "5302", "pm": 128, "sub": 1,
+            "bcd": "0407"}
+    app = App(platform=MockPlatform([spec], tmp_path, host_sensors=False))
+    try:
+        assert app.dispatch(ConnectDevice(key="0416:5302")).ok
+    finally:
+        app.close()
+
+    lines = _scrape_connect_lines(log_file)
+    path = [next((m for m in ("quirk_transport=", "streaming probe",
+                              "handshake OK") if m in ln), None) for ln in lines]
+    steps = [m for m in path if m]
+    assert steps.index("quirk_transport=") < steps.index("streaming probe") \
+        < len(steps) - 1 - steps[::-1].index("handshake OK"), lines
+
+
+def test_every_connect_marker_is_still_a_log_message() -> None:
+    """A phrase the report scrapes for must still be in a LOG MESSAGE under src/.
+
+    The markers restate log-message text, and a reworded message would drop
+    out of every report with nothing failing.  This reads the message argument
+    of every logging call in the shipped tree -- not every string: the marker
+    tuple itself is a string literal, so a gate over all literals matched each
+    marker against its own entry and guarded nothing (mutation-checked: a
+    phrase no message has passed).  MUTATION CHECK: add such a phrase to
+    ``_CONNECT_LOG_MARKERS`` -> fails, naming it.
+    """
+    from trcc.adapters.diagnostics.debug_report import _CONNECT_LOG_MARKERS
+
+    levels = {"debug", "info", "warning", "error", "exception", "critical"}
+    src = Path(__file__).resolve().parents[1] / "src" / "trcc"
+    messages: list[str] = []
+    for path in src.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not (isinstance(node, ast.Call) and node.args):
+                continue
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            first = node.args[1] if name == "trace" and len(node.args) > 1 else node.args[0]
+            if (name in levels or name == "trace") and isinstance(first, ast.Constant) \
+                    and isinstance(first.value, str):
+                messages.append(first.value)
+    dead = [m for m in _CONNECT_LOG_MARKERS if not any(m in t for t in messages)]
+    assert not dead, f"no log message contains {dead}"
 
 
 def test_an_api_request_reaches_the_log_file(
@@ -4562,3 +4626,54 @@ def test_a_terminal_start_writes_no_version_constant_or_per_frame_lines(
     leaked = [line for line in records
               if _site(line)[0].startswith("trcc.frame.") or _site(line) in _VERSION_CONSTANT]
     assert leaked == [], f"{len(leaked)} line(s), first: {leaked[0][:160]}"
+
+
+@pytest.mark.parametrize(("owner", "severity", "message", "fix"), [
+    (None, "OK", "not a package this system can name", ""),
+    ("trcc-linux", "OK", "trcc-linux -- TRCC's own release package", ""),
+    ("thermalright-trcc-git", "WARN",
+     "installed by thermalright-trcc-git -- a third-party package (the AUR's: "
+     "TRCC's own trcc-linux under another name), not built, tested or supported "
+     "by TRCC",
+     "Its packaging problems go to its maintainer: PAGE.  If an update stops on "
+     "'conflicting files', remove thermalright-trcc-git and install it again.  "
+     "Or switch to TRCC's own trcc-linux: REMOVE, then install it from "
+     "https://github.com/Lexonight1/thermalright-trcc-linux/releases/latest"),
+])
+def test_the_report_says_whose_package_installed_trcc(
+        fake_platform, monkeypatch: pytest.MonkeyPatch, owner: str | None,
+        severity: str, message: str, fix: str) -> None:
+    """#337: the report said only "installed_by package", so a third-party
+    AUR package -- whose updates stopped on conflicting files, twice -- was
+    invisible.  It is named now, and the user is told how past the conflict
+    and how onto TRCC's own.  MUTATION CHECK: answer OK for any owner and
+    the AUR row is no WARN."""
+    from types import SimpleNamespace
+
+    from trcc.adapters.diagnostics.health import check_package_owner
+
+    manager = SimpleNamespace(page=lambda p: "PAGE", remove_line=lambda p: "REMOVE")
+    monkeypatch.setattr(health_mod, "package_owner", lambda platform: owner)
+    monkeypatch.setattr(type(fake_platform), "packages", lambda self: manager)
+    result = check_package_owner(fake_platform)
+    assert (result.name, result.severity, result.message, result.fix_hint) == (
+        "package", severity, message, fix)
+
+
+@pytest.mark.parametrize(("encoder", "message"), [
+    (object(), "libturbojpeg -- JPEG panel frames keep full colour (4:4:4)"),
+    (None, "no libturbojpeg -- JPEG panel frames use Qt's encoder "
+           "(4:2:0 below quality 91)"),
+])
+def test_the_report_says_which_jpeg_encoder_panels_get(
+        monkeypatch: pytest.MonkeyPatch, encoder: object, message: str) -> None:
+    """A fringing complaint on a JPEG panel answers itself from the report
+    (#336).  MUTATION CHECK: answer the full-colour line either way and the
+    no-library case fails."""
+    from trcc.adapters.diagnostics.health import check_jpeg_encoder
+    from trcc.adapters.render import turbojpeg
+
+    monkeypatch.setattr(turbojpeg, "load", lambda: encoder)
+    result = check_jpeg_encoder()
+    assert (result.name, result.severity, result.message) == (
+        "jpeg-encoder", "OK", message)

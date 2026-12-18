@@ -15,7 +15,9 @@ recorded twice drifts, and this pair already had.
 """
 from __future__ import annotations
 
+import ast
 import sys
+from collections import Counter
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -114,6 +116,18 @@ KNOWN_UI_ASYMMETRY: dict[str, tuple[frozenset[str], str]] = {
         "wants the loose .zt back (ExportVideoClip + SetBackground), which is "
         "a different capability, not a missing one"
     )),
+    "CreateTheme": (frozenset({"cli", "api"}), (
+        "scoped: the one-shot form -- files in, a shown and saved theme out -- "
+        "for the two UIs with no editor (`trcc theme create`, create-theme, "
+        "2026-11-13).  A window builds the same theme a step at a time, and "
+        "all three reach every step: SetBackground, UploadCustomMask, "
+        "AddOverlayElement, SaveTheme (measured 2026-11-13)"
+    )),
+    "LoadImage": (frozenset({"cli", "qtgui"}), (
+        "scoped: the API shows a picture as a theme through CreateTheme "
+        "(create-theme), which runs it; a picture that is not to become a "
+        "theme is SendImage, which the API has"
+    )),
     "ToggleVideo": (frozenset({"cli", "gui", "qtgui"}), (
         "scoped: verb sugar over PauseVideo (shared), which the API exposes "
         "directly"
@@ -137,16 +151,16 @@ KNOWN_UI_ASYMMETRY: dict[str, tuple[frozenset[str], str]] = {
     # ── Listings each surface answers its own way ─────────────────────────
     # ListDevices: retired 2026-09-25 -- the CLI reaches it too now, through
     # the exit hook that names panels which blank when frames stop (#228).
-    "ModuleIcon": (frozenset({"api", "gui", "qtgui"}), (
+    "ModuleIcon": (frozenset({"api", "gui", "hudgui", "qtgui"}), (
         "scoped: a module's symbol as the bytes the App read (2026-10-22) -- "
-        "the API serves it at /system/modules/{key}/icon and both windows "
+        "the API serves it at /system/modules/{key}/icon and every window "
         "draw it on the tile; a terminal draws no pictures, and `trcc system "
         "modules list` names each module instead"
     )),
     # Developer mode installs code nobody reviewed.  No API route reaches it,
     # so a browser page cannot switch it on or install a folder through a
     # token that leaked: only a UI on this machine -- a window, or ``trcc``.
-    **{name: (frozenset({"cli", "gui", "qtgui"}), (
+    **{name: (frozenset({"cli", "gui", "hudgui", "qtgui"}), (
         "scoped: developer mode (2026-10-28) -- unsigned installs from a folder "
         "on this machine; deliberately no API route, so nothing remote can "
         "switch it on or install code nobody reviewed"))
@@ -165,16 +179,18 @@ KNOWN_UI_ASYMMETRY: dict[str, tuple[frozenset[str], str]] = {
         "route one day"
     )),
 
+    "InstallFullFfmpeg": (frozenset({"cli"}), (
+        "scoped: setup's offer to swap in an ffmpeg that plays Apple (HEVC) video "
+        "(2026-11-05).  It adds a third-party repository and runs sudo and the "
+        "package manager in a terminal, so only `trcc system setup` asks -- a "
+        "window or a REST client has no terminal to run it in.  Every UI shows "
+        "the same advice when a video cannot play")),
+
+
     # ── Asked only by the UI that needs the answer ────────────────────────
     # Recorded 2026-08-30 as "gap: qtgui answers this its own way", from an
     # assumption. TRACED the same day, and the assumption was wrong BOTH times
     # -- qtgui does not answer these differently, it does not ask them.
-    "PreviewSize": (frozenset({"gui"}), (
-        "scoped: qtgui does not ask -- preview_panel._refresh dispatches "
-        "BuildPreview and scales the surface to a fixed _PREVIEW_MAX, never "
-        "sizing per device. The gui needs this for its device-accurate bezel "
-        "(#136); the cockpit deliberately shows one fixed size"
-    )),
     "ResolveThemeDirectories": (frozenset({"gui"}), (
         "scoped: qtgui never resolves directories -- local_theme_browser "
         "dispatches ListThemes(resolution=...), asking for THEMES, and "
@@ -236,12 +252,6 @@ KNOWN_UI_ASYMMETRY: dict[str, tuple[frozenset[str], str]] = {
         "for every UI and undid disconnects (removed 2026-09-29); App.close "
         "blanks on shutdown"
     )),
-    "ClearModuleSource": (frozenset({"cli", "api"}), (
-        "gap: neither window has a stop for a module's background (the Audio "
-        "Visualizer's) -- picking any other background ends it; the CLI's "
-        "`display visual KEY` and the API's visual '' send it, and work with "
-        "the module off (2026-10-21)"
-    )),
     "ResetDevice": (frozenset({"cli", "api"}), (
         "gap: power-cycle + restore. It sat in exactly this blind spot, which is "
         "why nobody noticed it was DisconnectDevice byte-for-byte for the "
@@ -300,9 +310,6 @@ KNOWN_UI_ASYMMETRY: dict[str, tuple[frozenset[str], str]] = {
     )),
     "PauseVideo": (frozenset({"cli", "api"}), (
         "gap: toggle the per-device playback pause flag"
-    )),
-    "LoopVideo": (frozenset({"cli", "api"}), (
-        "gap: toggle whether playback wraps or sticks at the last frame"
     )),
     "UploadBootAnimation": (frozenset({"cli", "api"}), (
         "gap: upload a boot animation to a SCSI LCD's flash"
@@ -505,28 +512,33 @@ _QT_VIRTUALS = frozenset({
 _FRAMEWORK_ENTRIES = frozenset({"main", "run", "launch", "build_app"})
 
 
-def _identifier_corpus() -> str:
-    """Every line of src/ and tests/, for a name-reference check."""
-    return "\n".join(
-        f.read_text(encoding="utf-8")
-        for root in (_SRC, _ROOT / "tests")
-        for f in root.rglob("*.py")
-    )
+def _code_references() -> Counter[str]:
+    """How often each name is USED in code, across src/ and tests/: every
+    ``ast.Name`` and ``ast.Attribute``, and a string that is exactly an
+    identifier (``getattr(obj, "name")``, a Qt slot by name).
+
+    NOT text tokens.  They counted a function's own log line
+    (``"stop_video: device=%s"``), a comment naming it, and a same-named
+    function in another UI as callers -- so the gui's ``stop_video`` sat dead
+    with the gui credited for Stop, until 2026-11-05.
+    """
+    refs: Counter[str] = Counter()
+    for root in (_SRC, _ROOT / "tests"):
+        for f in root.rglob("*.py"):
+            for node in ast.walk(ast.parse(f.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Name):
+                    refs[node.id] += 1
+                elif isinstance(node, ast.Attribute):
+                    refs[node.attr] += 1
+                elif (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                      and node.value.isidentifier()):
+                    refs[node.value] += 1
+    return refs
 
 
 def _dispatching_functions_never_referenced() -> list[str]:
     """``file:line name`` for every ui/ function that dispatches but is dead."""
-    import ast
-    import re
-
-    # Every identifier and every ``def`` name, counted ONCE.  A regex per
-    # function over the 8 MB corpus cost 140 ms a name -- 31 s, half the
-    # suite (2026-10-10).  ``\bname\b`` matches exactly the whole-word
-    # tokens of ``\w+``, so the counts are the same -- compared on 412 names.
-    from collections import Counter
-    blob = _identifier_corpus()
-    tokens = Counter(re.findall(r"\w+", blob))
-    defs = Counter(re.findall(r"\bdef\s+(\w+)", blob))
+    refs = _code_references()
     dead: list[str] = []
     for path in layers.files("ui"):  # modules' ui/ too
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
@@ -545,9 +557,7 @@ def _dispatching_functions_never_referenced() -> list[str]:
                 and sub.func.attr in ("dispatch", "_dispatch")
                 for sub in ast.walk(node)
             )
-            if not dispatches:
-                continue
-            if tokens[node.name] - defs[node.name] == 0:
+            if dispatches and refs[node.name] == 0:
                 dead.append(f"{path.relative_to(_SRC)}:{node.lineno} {node.name}")
     return dead
 

@@ -10,24 +10,29 @@ import pytest
 
 from trcc.app import App
 from trcc.core.commands import ConnectDevice, DeviceConnectionIssues
+from trcc.core.errors import DeviceNotFoundError
 from trcc.core.results import ConnectResult
 from trcc.ui._errors import format_device_error
 
 
 def test_note_clear_and_query(fake_platform) -> None:
     app = App(fake_platform)
-    app.note_connect_issue(
+    app.connections.issues.note(
         ConnectResult(ok=False, key="0402:3922", message="boom", hints=["h"]))
-    assert [i.key for i in app.connection_issues()] == ["0402:3922"]
-    app.clear_connect_issue("0402:3922")
-    assert app.connection_issues() == []
+    assert [i.key for i in app.connections.issues.current()] == ["0402:3922"]
+    app.connections.issues.clear("0402:3922")
+    assert app.connections.issues.current() == []
+
+
+def _not_found(*_args: object, **_kwargs: object) -> None:
+    raise DeviceNotFoundError("no such product")
 
 
 def test_detach_clears_issue(fake_platform) -> None:
     app = App(fake_platform)
-    app.note_connect_issue(ConnectResult(ok=False, key="dead:beef", message="x"))
-    app.detach("dead:beef")
-    assert app.connection_issues() == []
+    app.connections.issues.note(ConnectResult(ok=False, key="87cd:70db", message="x"))
+    app.detach("87cd:70db")
+    assert app.connections.issues.current() == []
 
 
 def test_connect_failure_recorded_and_queryable(
@@ -36,13 +41,15 @@ def test_connect_failure_recorded_and_queryable(
     app = App(fake_platform)
     monkeypatch.setattr(app.platform, "check_permissions", lambda: ["NEEDS-X"])
 
-    # Unknown key → attach raises DeviceNotFoundError → recorded.
-    app.dispatch(ConnectDevice(key="dead:beef"))
+    # attach raises DeviceNotFoundError → recorded.  An unknown key no longer
+    # reaches attach (Settings refuses it first), so force it.
+    monkeypatch.setattr(app.connections, "attach", _not_found)
+    app.dispatch(ConnectDevice(key="87cd:70db"))
 
     result = app.dispatch(DeviceConnectionIssues())
     assert result.ok is True
     assert len(result.issues) == 1
-    assert result.issues[0].key == "dead:beef"
+    assert result.issues[0].key == "87cd:70db"
     assert result.issues[0].hints == ["NEEDS-X"]
 
 
@@ -92,7 +99,7 @@ def test_a_missing_scsi_node_fails_the_connect_instead_of_raising(
     result = app.dispatch(ConnectDevice(key="0402:3922"))
 
     assert (result.ok, result.message) == (False, _NO_NODE)
-    assert [i.message for i in app.connection_issues()] == [_NO_NODE]
+    assert [i.message for i in app.connections.issues.current()] == [_NO_NODE]
     assert errors == [_NO_NODE]
     assert "0402:3922" not in app.devices
 
@@ -111,7 +118,7 @@ def test_a_command_that_connects_first_reports_a_missing_node(
                                         path=tmp_path / "bg.png"))
 
     assert result.ok is False
-    assert [i.message for i in app.connection_issues()] == [_NO_NODE]
+    assert [i.message for i in app.connections.issues.current()] == [_NO_NODE]
 
 
 #: PyUsbBulkTransport.read on a timeout: "USB read failed: {pyusb error}".

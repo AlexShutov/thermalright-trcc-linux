@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
@@ -434,14 +434,11 @@ class ReadSensors(Query[SensorsResult]):
         # broadcast, so both paths have to label a reading identically or
         # one of them renders "122.0 °C".
         readings: list[SensorReading] = [
-            SensorReading(
-                sensor_id=d.sensor_id,
-                category=d.category,
-                value=personalized[d.sensor_id],
-                unit=personalize_unit(d.sensor_id, d.unit,
-                                      temp_unit=s.temp_unit),
-                label=d.label,
-            )
+            # ``replace``: every field of the reading, the explanation a
+            # module gave it included -- built field by field it was lost.
+            replace(d, value=personalized[d.sensor_id],
+                    unit=personalize_unit(d.sensor_id, d.unit,
+                                          temp_unit=s.temp_unit))
             for d in descriptors if d.sensor_id in personalized
         ]
         # The gap between descriptors and readings is where a metric goes
@@ -486,6 +483,7 @@ class ListSensors(Query[SensorsListResult]):
                 category=d.category,
                 unit=d.unit,
                 label=d.label,
+                explanation=d.explanation,
             )
             for d in descriptors
         ]
@@ -715,6 +713,15 @@ class RunSetup(Command[SetupResult]):
         # a pre-install warning as a result).
         code = app.platform.setup(dry_run=self.dry_run)
         warnings = app.platform.check_permissions()
+        # An iPhone records HEVC, which some distros' ffmpeg leaves out --
+        # Fedora's stock ffmpeg-free.  Told here, where the user is setting
+        # up, rather than when the first Apple video will not play.
+        offer = ""
+        if (full := app.platform.full_ffmpeg_hint()) and app.video_tool.lacks_decoders(("hevc",)):
+            log.warning("RunSetup.execute: this ffmpeg has no HEVC decoder")
+            warnings.append("Apple videos (HEVC) will not play with this ffmpeg -- "
+                            f"to get the full one: {full}")
+            offer = full
         log.info("RunSetup.execute: exit=%d, %d permission warning(s): %s",
                  code, len(warnings), warnings)
         return SetupResult(
@@ -722,7 +729,39 @@ class RunSetup(Command[SetupResult]):
             message=f"Setup completed with exit code {code}",
             exit_code=code,
             warnings=warnings,
+            full_ffmpeg=offer,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class InstallFullFfmpeg(Command[SetupResult]):
+    """Swap this system's ffmpeg for one that plays Apple (HEVC) video --
+    the steps ``RunSetup`` offered (``Platform.full_ffmpeg_hint``), run once
+    the user said yes.  They add a third-party repository (RPM Fusion,
+    Packman via opi), so a UI only ever runs this on an explicit yes.
+
+    In the caller's process, in its terminal: sudo and the package manager
+    ask their own questions there, and nothing times them out.  Says what
+    happened by asking the video tool again, not by trusting exit codes.
+    """
+    RUNS_IN_CALLER: ClassVar[bool] = True
+    WAITS_ON_USER: ClassVar[bool] = True
+
+    def execute(self, app: App) -> SetupResult:
+        steps = app.platform.full_ffmpeg_hint()
+        log.info("InstallFullFfmpeg.execute: %s", steps or "(nothing to run here)")
+        if not steps:
+            return SetupResult(ok=False, exit_code=1,
+                               message="There is no fuller ffmpeg to install on this system.")
+        code = app.platform.install_full_ffmpeg()
+        if lacking := app.video_tool.lacks_decoders(("hevc",)):
+            log.warning("InstallFullFfmpeg.execute: exit %d, still lacking %s", code, lacking)
+            return SetupResult(ok=False, exit_code=code or 1, message=(
+                f"The full ffmpeg was not installed (exit {code}) -- Apple videos "
+                f"still will not play.  To try by hand: {steps}"))
+        log.info("InstallFullFfmpeg.execute: done, HEVC decodes now")
+        return SetupResult(ok=True, exit_code=0,
+                           message="The full ffmpeg is installed -- Apple videos will play.")
 
 @dataclass(frozen=True, slots=True)
 class RunHealthCheck(Query[HealthReportResult]):
@@ -829,7 +868,7 @@ class GenerateDebugReport(Command[DebugReportPayload]):
         """
         from ...daemon import held_devices, is_this_process_the_daemon
         from ...ipc import daemon_running
-        from .device import DeviceState, ListDevices
+        from .connection import DeviceState, ListDevices
         states = [app.dispatch(DeviceState(key=entry.key))
                   for entry in app.dispatch(ListDevices()).devices]
         probe = True

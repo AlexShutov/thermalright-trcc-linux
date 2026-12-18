@@ -45,7 +45,7 @@ Your device should appear in the sidebar. Click it to select it.
 
 ## The GUI
 
-The GUI matches the Windows TRCC app layout. Here's what each area does:
+The GUI matches the Windows TRCC app layout. Here's what each area does. (Prefer a lighter look? `trcc hud` opens **hudgui**, the same app as a HUD: a thin bar whose Devices, Sensors, Modules, Control Center and About panels drop down over a live preview. Its Devices panel has the same theme tabs, Settings panel and module pages as this window.)
 
 ### Sidebar (Left)
 - **Sensor** (top) — live system metrics panel (see [System Monitoring](#system-monitoring))
@@ -186,7 +186,7 @@ Mirror a region of your screen to the LCD:
 - **Border toggle** — show/hide the capture region border on screen
 - **Audio toggle** — enable mic visualization (spectrum bars at the bottom of the frame)
 
-Changing W or H keeps the region's aspect ratio.
+Changing W or H keeps the region the same shape as your LCD, so what you frame is what the panel shows.
 
 Toggle the panel OFF to return to your last theme.
 
@@ -197,7 +197,9 @@ On Wayland desktops, TRCC uses the PipeWire screen-cast portal for screen captur
 
 ## Audio Visuals
 
-The **Audio visuals** tab comes with the Audio Visualizer module — install it from **Modules → Get modules** ([Modules Guide](GUIDE_MODULES.md#audio-visualizer)). It is a gallery of sound-driven animations: one tile per visual (and per preset). Clicking one makes it the panel's background; picking any other background ends it. CLI: `trcc display visuals` lists them, `trcc display visual` plays one.
+The **Audio visuals** tab comes with the Audio Visualizer module — install it from **Modules → Get modules** ([Modules Guide](GUIDE_MODULES.md#audio-visualizer)). It is a gallery of sound-driven animations: one tile per visual (and per preset). Clicking one plays it on the panel; picking any other background ends it. CLI: `trcc display visuals` lists them, `trcc display visual` plays one.
+
+Above the sliders, **Off | Background | Box** says where it plays: nowhere, filling the panel, or in a box in a corner over the theme (pick the corner and the size beside it). The lit button always shows what the panel is doing.
 
 ---
 
@@ -272,7 +274,7 @@ The gold bar at the top also has:
 
 ## Closing the Window vs Quitting
 
-One TRCC process runs your panels; the GUI, `trcc qtgui`, the CLI and the API are all remote controls for it, and the first one you start starts it.
+One TRCC process runs your panels; the GUI, hudgui (`trcc hud`), `trcc qtgui`, the CLI and the API are all remote controls for it, and the first one you start starts it. Open any of them, or several at once: each shows what the others did.
 - Closing the window hides it to the tray. The tray's **Exit** closes the window only — the panels keep playing.
 - `trcc kill` stops TRCC itself.
 - `trcc status` shows what every device is doing; `trcc daemon-status` says whether TRCC is running.
@@ -288,6 +290,7 @@ Commands that act on a device take its `VID:PID` key as the first argument —
 
 ```bash
 # Device management
+trcc quickstart                               # guided first run: doctor, device scan, what to do next
 trcc detect                                   # list connected devices
 trcc device state 0402:3922                   # identity, handshake + profile
 
@@ -295,7 +298,14 @@ trcc device state 0402:3922                   # identity, handshake + profile
 trcc display send-image 0402:3922 image.png   # send an image to the LCD
 trcc display load-theme 0402:3922 ~/.trcc/data/theme320320/Theme1   # load a theme
 trcc display set-brightness 0402:3922 80      # set brightness to 80%
+trcc display sleep 0402:3922                  # blank the panel until restore-theme
+trcc display restore-theme 0402:3922          # put the saved display back
 trcc display set-orientation 0402:3922 90     # rotate display
+
+# Build a theme and save it: a picture or video, an optional mask, and readings
+trcc theme create 0402:3922 MyTheme --bg photo.jpg --mask frame.png \
+     --metric 'cpu:temp:160,90:#ff8800:24'   # quote it: # starts a shell comment
+trcc theme export-current 0402:3922 ~/mine.tr  # export what the panel shows (.tr, the Windows app's format, or .zip)
 
 # LED
 trcc led color 0416:8001 ff0000               # set LED to red
@@ -303,9 +313,11 @@ trcc led mode 0416:8001 breathing             # breathing effect
 trcc led toggle 0416:8001 off                 # turn off LEDs
 
 # System
-trcc doctor                                   # check dependencies
+trcc doctor                                   # check dependencies and their versions
 trcc report                                   # generate diagnostic report
 trcc system info                              # show system info
+trcc system paths                             # where config, data, logs and your themes live (--key for one device)
+trcc system upgrade                           # print the upgrade command for how you installed
 
 # Interactive
 trcc shell                                    # interactive shell with tab completion
@@ -346,6 +358,8 @@ curl http://127.0.0.1:8080/system/metrics
 ```
 
 Interactive Swagger docs at `http://127.0.0.1:8080/docs` when the server is running.
+Started with `--token`, press **Authorize** on that page and enter the token once;
+every call you try from it then sends it.
 
 See the full [API Reference](REFERENCE_API.md) for every endpoint.
 
@@ -381,11 +395,11 @@ trcc system list-languages       # show all available languages
 ## Tips and Tricks
 
 ### Autostart on Login
+The first time you open `trcc gui` it turns autostart on. TRCC then starts minimized to tray at login and restores your last theme.
 ```bash
-trcc system autostart enable     # per-user, no sudo
 trcc system autostart status     # check whether it is on
+trcc system autostart disable    # turn it off (enable turns it back on); per-user, no sudo
 ```
-Installs the autostart entry. TRCC starts minimized to tray and restores your last theme.
 
 ### Run in Background (Headless)
 ```bash
@@ -415,11 +429,11 @@ the frameless Windows-style shell.
 TRCC supports multiple LCD/LED devices simultaneously. Each device gets its own config, theme, and overlay settings. Click a device in the sidebar to switch.
 
 ### Brightness Schedule
-Set brightness from the CLI or API on a cron job:
+Set brightness from the CLI or API on a cron job. Cron does not set `XDG_RUNTIME_DIR`, which is where the running TRCC listens, so give it on each line — without it the job cannot find TRCC and starts a second one:
 ```bash
 # Low brightness at night (crontab -e)
-0 22 * * * trcc display set-brightness 0402:3922 30
-0 8  * * * trcc display set-brightness 0402:3922 100
+0 22 * * * XDG_RUNTIME_DIR=/run/user/$(id -u) trcc display set-brightness 0402:3922 30
+0 8  * * * XDG_RUNTIME_DIR=/run/user/$(id -u) trcc display set-brightness 0402:3922 100
 ```
 
 ### Custom Overlay Fonts

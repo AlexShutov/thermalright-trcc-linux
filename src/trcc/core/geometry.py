@@ -27,7 +27,14 @@ from pathlib import Path
 from typing import Literal
 
 from .logs import per_frame
-from .models import FitMode, Theme, oriented_resolution
+from .models import (
+    INSET_SHARES,
+    FitMode,
+    InsetChoice,
+    InsetCorner,
+    Theme,
+    oriented_resolution,
+)
 from .protocol import DeviceProfile
 
 log = logging.getLogger(__name__)
@@ -306,6 +313,34 @@ class FitRect:
     y: int
 
 
+def inset_rect(canvas: tuple[int, int], choice: InsetChoice) -> FitRect:
+    """Where *choice*'s box sits on an upright *canvas*: its share of the
+    canvas's width and height (:data:`INSET_SHARES`), flush in its corner."""
+    cw, ch = canvas
+    share = INSET_SHARES[choice.size]
+    w, h = max(1, round(cw * share)), max(1, round(ch * share))
+    right = choice.corner in (InsetCorner.TOP_RIGHT, InsetCorner.BOTTOM_RIGHT)
+    bottom = choice.corner in (InsetCorner.BOTTOM_LEFT, InsetCorner.BOTTOM_RIGHT)
+    rect = FitRect(w, h, cw - w if right else 0, ch - h if bottom else 0)
+    frame_log.debug("inset_rect: %s %s on %dx%d -> %s", choice.corner.value,
+                    choice.size.value, cw, ch, rect)
+    return rect
+
+
+def element_rect(canvas: tuple[int, int], x: int, y: int, width: int,
+                 height: int) -> FitRect | None:
+    """Where a theme's module element (#328) draws on an upright *canvas*:
+    its own rectangle, cut to the canvas -- None when nothing of it is on
+    the panel."""
+    cw, ch = canvas
+    left, top = max(0, x), max(0, y)
+    w, h = min(x + width, cw) - left, min(y + height, ch) - top
+    rect = FitRect(w, h, left, top) if w > 0 and h > 0 else None
+    frame_log.debug("element_rect: %d,%d %dx%d on %dx%d -> %s", x, y, width,
+                    height, cw, ch, rect)
+    return rect
+
+
 def largest_fit_size(source: tuple[int, int], panel: tuple[int, int]) -> tuple[int, int]:
     """The smallest size of *source* that loses nothing any fit mode shows on *panel*.
 
@@ -414,7 +449,7 @@ def fit_rect_for_mode(
     """Where a source frame lands, for the fit the user actually chose.
 
     ONE implementation for both consumers.  The render path (``services/
-    display._fit``) and the ``Theme.zt`` exporter (``services/video_export``)
+    layers.Picture``) and the ``Theme.zt`` exporter (``services/video_export``)
     each composed this themselves, which is why the trimmer's W/H buttons
     could letterbox on screen and do something else on the panel — and why the
     exporter ignored the choice entirely (#291).

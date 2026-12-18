@@ -12,6 +12,7 @@ from trcc.core.commands import (
     AddOverlayElement,
     ApplyMask,
     BuildPreview,
+    ClearInset,
     ConfigureSlideshow,
     ConnectDevice,
     ControlCenterSnapshot,
@@ -25,8 +26,8 @@ from trcc.core.commands import (
     LoadImage,
     LoadTheme,
     LoadVideo,
-    LoopVideo,
     PauseVideo,
+    PlaceModule,
     PlayVideo,
     ProbeVideoDuration,
     RenderDcStandalone,
@@ -40,6 +41,7 @@ from trcc.core.commands import (
     SetBrightness,
     SetFitMode,
     SetGameMode,
+    SetInset,
     SetMaskPosition,
     SetMaskVisible,
     SetMediaPlayer,
@@ -65,7 +67,13 @@ from ...core.errors import TrccError
 from ...core.models import (
     CUTTER_DEFAULT_FPS,
     MEDIA,
+    OVERLAY_DEFAULT_CLOCK_SOURCE,
+    OVERLAY_DEFAULT_COLOR,
+    OVERLAY_DEFAULT_FORMAT,
+    OVERLAY_DEFAULT_SIZE,
     FitMode,
+    InsetCorner,
+    InsetSize,
     MediaKind,
     OverlayElementType,
 )
@@ -76,7 +84,6 @@ from ._ctx import (
     dispatch_echo,
     emit_json,
     get_app,
-    parse_on_off,
     recover_or_exit,
     resolution_for,
     wait_until_interrupted,
@@ -159,6 +166,34 @@ def set_fit_mode(
     """Set how the background fits the canvas."""
     log.info("cli display set-fit-mode: key=%s mode=%s", key, mode)
     dispatch_echo(SetFitMode(key=key, mode=mode.lower()))
+
+
+@app.command("set-inset")
+def set_inset(
+    key: DeviceKey,
+    module: str = typer.Argument(..., help="The module whose picture goes in the box"),
+    corner: str = typer.Option(
+        InsetCorner.BOTTOM_RIGHT.value,
+        help="Corner: " + ", ".join(c.value for c in InsetCorner)),
+    size: str = typer.Option(
+        InsetSize.MEDIUM.value,
+        help="Size: " + ", ".join(z.value for z in InsetSize)),
+    over_metrics: bool = typer.Option(
+        False, "--over-metrics/--under-metrics",
+        help="Draw the box over the metrics instead of under them"),
+) -> None:
+    """Put a module's picture in a box over the panel's theme."""
+    log.info("cli display set-inset: key=%s module=%s corner=%s size=%s "
+             "over_metrics=%s", key, module, corner, size, over_metrics)
+    dispatch_echo(SetInset(key=key, module=module, corner=corner.lower(),
+                           size=size.lower(), over_metrics=over_metrics))
+
+
+@app.command("clear-inset")
+def clear_inset(key: DeviceKey) -> None:
+    """Take the box away; the theme under it is untouched."""
+    log.info("cli display clear-inset: key=%s", key)
+    dispatch_echo(ClearInset(key=key))
 
 
 @app.command("overlay")
@@ -658,20 +693,10 @@ def video_status(
 
     Answers "is a video loaded, where is it, how fast" without rendering a
     frame — the query half of the video surface, alongside ``play-video`` /
-    ``stop-video`` / ``pause-video`` / ``seek-video`` / ``loop-video``.
+    ``stop-video`` / ``pause-video`` / ``seek-video``.
     """
     log.info("cli display video-status: key=%s", key)
     dispatch_echo(VideoStatus(key=key))
-
-
-@app.command("loop-video")
-def loop_video(
-    key: str = typer.Argument(..., help="Device key"),
-    state: str = typer.Argument(..., help="'on' (loop) or 'off' (single-pass)"),
-) -> None:
-    """Toggle whether video wraps at the end or sticks at the last frame."""
-    log.info("cli display loop-video: key=%s state=%s", key, state)
-    dispatch_echo(LoopVideo(key=key, loop=parse_on_off(state)))
 
 
 @app.command("upload-mask")
@@ -763,13 +788,14 @@ def overlay_add(
     text: str = typer.Option("", "--text", help="Text content (type=text)"),
     metric: str = typer.Option("", "--metric", help="Metric id (type=metric)"),
     fmt: str = typer.Option(
-        "{value}", "--format", help="Metric format string",
+        OVERLAY_DEFAULT_FORMAT, "--format", help="Metric format string",
     ),
     source: str = typer.Option(
-        "time", "--source", help="Clock source: time / weekday / date",
+        OVERLAY_DEFAULT_CLOCK_SOURCE, "--source",
+        help="Clock source: time / weekday / date",
     ),
-    color: str = typer.Option("#ffffff", "--color"),
-    size: int = typer.Option(16, "--size"),
+    color: str = typer.Option(OVERLAY_DEFAULT_COLOR, "--color"),
+    size: int = typer.Option(OVERLAY_DEFAULT_SIZE, "--size"),
     font: str = typer.Option(
         "", "--font",
         help="Font family, e.g. 'Microsoft YaHei' (list them with `trcc system list-fonts`); empty keeps the theme default",
@@ -781,6 +807,10 @@ def overlay_add(
         help="Draw the metric's unit (°C/%/MHz/RPM) after the number, or the "
              "bare number when the unit is baked into the theme art",
     ),
+    ref: str = typer.Option(
+        "", "--ref", help="What a module draws (type=module): <folder>/<id>"),
+    width: int = typer.Option(0, "--width", help="The module picture's width (type=module)"),
+    height: int = typer.Option(0, "--height", help="Its height (type=module)"),
     element_id: str = typer.Option(
         "", "--id", help="Explicit element id (default: auto-generated UUID)",
     ),
@@ -788,14 +818,38 @@ def overlay_add(
     """Add a user-edited overlay element to a device."""
     log.info(
         "cli display overlay-add: key=%s type=%s x=%s y=%s metric=%s "
-        "show_unit=%s element_id=%s",
-        key, type_, x, y, metric, show_unit, element_id,
+        "show_unit=%s ref=%s %sx%s element_id=%s",
+        key, type_, x, y, metric, show_unit, ref, width, height, element_id,
     )
     result = get_app().dispatch(AddOverlayElement(
         key=key, type=type_, x=x, y=y, text=text, metric=metric,
         format=fmt, source=source, color=color, size=size, font=font,
-        bold=bold, italic=italic, show_unit=show_unit, element_id=element_id,
+        bold=bold, italic=italic, show_unit=show_unit, ref=ref, width=width,
+        height=height, element_id=element_id,
     ))
+    typer.echo(result.message)
+    if result.ok and result.element is not None:
+        typer.echo(f"  id: {result.element.id}")
+    if not result.ok:
+        raise typer.Exit(code=1)
+
+
+@app.command("place-module")
+def place_module(
+    key: DeviceKey,
+    module: str = typer.Argument(
+        "", help="The module whose picture the layout gets (default: the one "
+                 "drawing on the panel now)"),
+    x: int = typer.Option(0, "--x", help="Left edge"),
+    y: int = typer.Option(0, "--y", help="Top edge"),
+    width: int = typer.Option(0, "--width", help="Width (0: the rest of the panel from x, y)"),
+    height: int = typer.Option(0, "--height", help="Height (0: the rest of the panel from x, y)"),
+) -> None:
+    """Put what a module draws on the panel now in a rectangle of its layout."""
+    log.info("cli display place-module: key=%s module=%s at %s,%s %sx%s",
+             key, module, x, y, width, height)
+    result = get_app().dispatch(PlaceModule(key=key, module=module, x=x, y=y,
+                                            width=width, height=height))
     typer.echo(result.message)
     if result.ok and result.element is not None:
         typer.echo(f"  id: {result.element.id}")
@@ -826,17 +880,21 @@ def overlay_update(
         help="Draw the metric's unit (°C/%/MHz/RPM) after the number, or the "
              "bare number when the unit is baked into the theme art",
     ),
+    ref: str | None = typer.Option(None, "--ref"),
+    width: int | None = typer.Option(None, "--width"),
+    height: int | None = typer.Option(None, "--height"),
 ) -> None:
     """Mutate fields on an existing user-edited overlay element."""
     log.info(
-        "cli display overlay-update: key=%s element_id=%s show_unit=%s",
-        key, element_id, show_unit,
+        "cli display overlay-update: key=%s element_id=%s show_unit=%s ref=%s "
+        "%sx%s", key, element_id, show_unit, ref, width, height,
     )
     result = get_app().dispatch(UpdateOverlayElement(
         key=key, element_id=element_id,
         x=x, y=y, color=color, size=size, font=font, text=text,
         metric=metric, format=fmt, source=source,
-        bold=bold, italic=italic, show_unit=show_unit,
+        bold=bold, italic=italic, show_unit=show_unit, ref=ref, width=width,
+        height=height,
     ))
     typer.echo(result.message)
     if not result.ok:
@@ -1107,11 +1165,13 @@ def test(
 def sleep(
     key: DeviceKey,
 ) -> None:
-    """Blank the panel so it goes dark (the shutdown / turn-off action).
+    """Blank the panel until ``trcc display restore-theme`` turns it back on.
 
     Sends a solid-black frame (LCD) or an all-off payload (LED) — the same
     Command the GUI + daemon fire at PC shutdown so the screen doesn't hold
-    its last image lit.  Idempotent; auto-connects in a fresh process.
+    its last image lit.  The black frame holds the panel, so brightness alone
+    does not wake it; ``restore-theme`` does, and on an LED device any LED
+    setting does (#334).  Idempotent; auto-connects in a fresh process.
     """
     log.info("cli display sleep: key=%s", key)
     app_obj = get_app()

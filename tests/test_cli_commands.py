@@ -455,13 +455,13 @@ def test_status_says_whether_game_mode_is_on(
 ) -> None:
     """``trcc status`` lists each panel's game mode: a panel that blacks out
     under load is otherwise a mystery in a pasted status."""
-    from trcc.app import App
+    from trcc.services.send_workers import SendWorkers
     from trcc.ui.cli import _ctx
 
     from .conftest import _CliRenderer, _reset_cli_ctx
     from .mock_platform import MockPlatform
 
-    monkeypatch.setattr(App, "add_task", lambda self, task: None)
+    monkeypatch.setattr(SendWorkers, "add_task", lambda self, task: None)
     _ctx.set_platform(MockPlatform(
         [{"vid": "0402", "pid": "3922", "fbl": 100}], tmp_path))
     _ctx.set_renderer(_CliRenderer())
@@ -914,14 +914,6 @@ def test_display_seek_negative_rejected(
     assert result.exit_code != 0
 
 
-def test_display_loop_no_playback(cli_runner: CliRunner, cli_app) -> None:
-    del cli_app
-    result = cli_runner.invoke(
-        _app(), ["display", "loop-video", "0402:3922", "off"],
-    )
-    assert result.exit_code != 0
-
-
 def test_display_list_masks_empty(
     cli_runner: CliRunner, cli_app, tmp_path,
 ) -> None:
@@ -1184,9 +1176,15 @@ def test_a_redirected_report_says_it_is_not_the_report(
     report and names the file to attach -- in the output, and on stderr,
     which the redirect leaves on the terminal.
 
-    MUTATION CHECK: drop the not-a-terminal branch and both lines are gone."""
+    MUTATION CHECK: drop the not-a-terminal branch and both lines are gone.
+
+    The trcc launchers on PATH are this machine's, not the test's: a box with
+    two (~/.local/bin and /usr/bin) logged "2 trcc on PATH" onto the stderr
+    this compares, and failed here while CI passed (2026-12-02)."""
+    from trcc.adapters.diagnostics import install
     from trcc.ui.cli import system
     monkeypatch.setattr(system, "_to_a_terminal", lambda: False)
+    monkeypatch.setattr(install, "_find_executables", lambda name="trcc": ())
 
     result = cli_runner.invoke(_app(), ["report"])
 
@@ -1589,7 +1587,7 @@ def test_system_paths_key_errors_when_the_device_is_not_connected(
 ) -> None:
     """``--key`` on an unconnected device fails loudly instead of answering.
 
-    A one-shot CLI does not coldplug (``App.discover_and_connect``: "one-shot
+    A one-shot CLI does not coldplug (``Connections.discover_and_connect``: "one-shot
     CLI scripts skip it"), so without this guard the command would print the
     GENERIC libraries under a flag that says "this device's" -- indistinguish-
     able from a correct answer, and the user pastes it into an issue.
@@ -1719,22 +1717,21 @@ def test_metric_spec_keeps_colons_in_the_metric_key(
     as `cpu` and the coords as `temp` — making --metric unusable with every
     real sensor, the documented example included.
     """
-    from trcc.ui.cli.theme import _parse_metric_spec
+    from trcc.core.commands.theme import metric_element
 
-    assert _parse_metric_spec(spec) == {
-        "metric": metric, "x": x, "y": y, "color": color, "size": size,
+    assert metric_element(spec) == {
+        "type": "metric", "metric": metric, "x": x, "y": y, "color": color,
+        "size": size,
     }
 
 
 @pytest.mark.parametrize("spec", ["bogus", "cpu:temp", "cpu:temp:notcoords", ""])
 def test_metric_spec_still_rejects_garbage(spec: str) -> None:
     """Locating coords by shape must not make the parser accept anything."""
-    import typer
+    from trcc.core.commands.theme import metric_element
 
-    from trcc.ui.cli.theme import _parse_metric_spec
-
-    with pytest.raises(typer.BadParameter):
-        _parse_metric_spec(spec)
+    with pytest.raises(ValueError, match="Invalid metric spec"):
+        metric_element(spec)
 
 
 # ── #228 / #267: a one-shot command on a panel that blanks when frames stop ──
@@ -2230,6 +2227,40 @@ def test_api_without_tls_is_plain_http(
     assert result.exit_code == 0, result.output
     assert served["tls"] is None
     assert "Serving on http://127.0.0.1:9080" in result.output
+
+
+def test_api_says_in_one_line_why_its_libraries_did_not_load(
+    cli_runner: CliRunner, cli_app, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#348: pydantic refused its pydantic-core with ``SystemError`` and
+    ``trcc serve`` died on a traceback, after its session had started.
+    MUTATION CHECK: catch only ``ImportError`` and the SystemError escapes."""
+    import importlib
+
+    from trcc.ui.api import main as api_main
+
+    del cli_app
+    served: dict = {}
+    monkeypatch.setattr(api_main, "serve", lambda **kw: served.update(kw))
+    real = importlib.import_module
+
+    def broken(name: str, package: str | None = None):
+        if name == "uvicorn":
+            raise SystemError("The installed pydantic-core version (2.50.2) "
+                              "is incompatible")
+        return real(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", broken)
+
+    result = cli_runner.invoke(_app(), ["serve"])
+
+    assert result.exit_code == 1
+    assert ("The REST API cannot start: SystemError: The installed "
+            "pydantic-core version (2.50.2) is incompatible\n"
+            "Run `trcc doctor` -- its api-stack line says how to fix it."
+            ) in result.output
+    assert "Traceback" not in result.output
+    assert served == {}                      # nothing was started
 
 
 def test_api_refuses_a_certificate_without_its_key(

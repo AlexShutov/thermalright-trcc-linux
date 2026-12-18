@@ -35,6 +35,8 @@ JPEG-path rule and an RGB565 panel should not notice it moving.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from trcc.core.protocol import FBL_PROFILES, DeviceProfile, get_profile
@@ -121,47 +123,187 @@ def test_an_oversized_frame_is_shrunk_not_shipped() -> None:
     assert len(payload) > 0
 
 
-def _jpeg_sampling_factors(data: bytes) -> list[tuple[int, int]]:
-    """(H, V) JPEG sampling factors per component, from the SOF0/SOF2 marker."""
-    index = 0
-    length = len(data)
-    while index < length - 4:
-        if data[index] == 0xFF and data[index + 1] in (0xC0, 0xC1, 0xC2, 0xC3):
-            components = data[index + 9]
-            return [
-                (
-                    data[index + 10 + j * 3 + 1] >> 4,
-                    data[index + 10 + j * 3 + 1] & 0x0F,
-                )
-                for j in range(components)
-            ]
-        index += 1
+# ── Full colour resolution: TurboJPEG at 4:4:4 (#336) ────────────────────
+
+def _sampling(data: bytes) -> list[tuple[int, int]]:
+    """(H, V) JPEG sampling factors per component, from the SOF marker --
+    Alex Shutov's reader from #336."""
+    for i in range(len(data) - 4):
+        if data[i] == 0xFF and data[i + 1] in (0xC0, 0xC1, 0xC2, 0xC3):
+            return [(data[i + 11 + 3 * j] >> 4, data[i + 11 + 3 * j] & 0x0F)
+                    for j in range(data[i + 9])]
     return []
 
 
-def test_jpeg_is_444_not_420_chroma_subsampling() -> None:
-    """Qt keeps 4:4:4 only at its top quality and falls to 4:2:0 the moment the
-    shrink loop lowers it (measured on Qt 6.12: q<=85 → luma 2x2, chroma 1x1).
+def _needs_turbojpeg() -> None:
+    from trcc.adapters.render import turbojpeg
+    if turbojpeg.load() is None:
+        pytest.skip("no libturbojpeg on this machine -- CI installs it")
 
-    ``encode_payload`` runs that loop whenever a frame would ship over the 450 KB
-    firmware ceiling (#251) — exactly a saturated overlay edge (a red gauge edge
-    over a live theme), whose subsampled chroma shows as a jagged fringe while a
-    flat-colour neighbour does not.  We route JPEG through Pillow at
-    ``subsampling=0``, so every quality must stay 4:4:4 (1x1 per component).
-    """
+
+def _grating(renderer, w: int, h: int):
+    """1 px vertical lines of changing colour: the worst case for size."""
+    from PySide6.QtGui import QColor, QPainter
+    surface = renderer.create_surface(w, h)
+    painter = QPainter(surface)
+    for x in range(0, w, 2):
+        painter.setPen(QColor((x * 37) % 256, (x * 91) % 256, (x * 53) % 256))
+        painter.drawLine(x, 0, x, h)
+    painter.end()
+    return surface
+
+
+def test_every_quality_the_loop_reaches_keeps_full_colour() -> None:
+    """Qt keeps 4:4:4 only at quality 91 and up and falls to 4:2:0 below --
+    exactly where the shrink loop goes when a frame would not fit, so a
+    saturated edge fringed on the panel.  Found, measured and first tested by
+    Alex Shutov (#336).  TurboJPEG where the system has it, Pillow otherwise
+    (our fork's macOS path) -- both keep 4:4:4.  MUTATION CHECK: encode with
+    ``SAMP_420`` in the 4:4:4 attempts and q<=90 reads 2x2."""
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QImage
 
+    from trcc.adapters.render import turbojpeg
+    from trcc.adapters.render.qt import QtRenderer, _pillow_image
+    if turbojpeg.load() is None and _pillow_image() is None:
+        pytest.skip("neither libturbojpeg nor Pillow on this machine")
+
+    surface = QImage(64, 64, QImage.Format.Format_RGB32)
+    surface.fill(Qt.GlobalColor.red)
+    for quality in (95, 75, 45, 30):
+        sampling = _sampling(QtRenderer().encode_jpeg(surface, quality=quality))
+        assert sampling == [(1, 1)] * 3, f"q={quality}: {sampling}"
+
+
+def test_without_turbojpeg_pillow_keeps_full_colour(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """No libturbojpeg (macOS pip install): Pillow is the fallback and keeps
+    full colour at every quality -- 4:4:4, never Qt's 4:2:0 below quality 91.
+    MUTATION CHECK: drop the Pillow branch and q=75 reads 2x2."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage
+
+    from trcc.adapters.render import turbojpeg
+    from trcc.adapters.render.qt import QtRenderer
+
+    monkeypatch.setattr(turbojpeg, "load", lambda: None)
+    surface = QImage(64, 64, QImage.Format.Format_RGB32)
+    surface.fill(Qt.GlobalColor.red)
+    data = QtRenderer().encode_jpeg(surface, quality=75)
+    assert data[:2] == b"\xff\xd8" and _sampling(data) == [(1, 1)] * 3
+
+
+def test_without_turbojpeg_or_pillow_qt_still_sends_the_frame(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Neither encoder available: Qt's writer, as before -- 4:2:0 below
+    quality 91, never no frame.  MUTATION CHECK: drop the Qt branch and a
+    missing library raises."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage
+
+    from trcc.adapters.render import qt as qt_module
+    from trcc.adapters.render import turbojpeg
+    from trcc.adapters.render.qt import QtRenderer
+
+    monkeypatch.setattr(turbojpeg, "load", lambda: None)
+    monkeypatch.setattr(qt_module, "_pillow_image", lambda: None)
+    surface = QImage(64, 64, QImage.Format.Format_RGB32)
+    surface.fill(Qt.GlobalColor.red)
+    data = QtRenderer().encode_jpeg(surface, quality=75)
+    assert data[:2] == b"\xff\xd8" and _sampling(data) == [(2, 2), (1, 1), (1, 1)]
+
+
+def test_a_pillow_frame_too_big_at_full_colour_still_fits_in_420(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """No TurboJPEG: Pillow retries 4:2:0 after q=30 in 4:4:4 does not fit, so
+    the frame still stays under the 450 KB ceiling rather than being dropped
+    (#251).  MUTATION CHECK: drop the Pillow 4:2:0 attempts and the payload
+    comes back over the limit."""
+    from trcc.adapters.render import turbojpeg
+    from trcc.adapters.render.qt import QtRenderer
+
+    monkeypatch.setattr(turbojpeg, "load", lambda: None)
+    renderer = QtRenderer()
+    surface = _grating(renderer, 1920, 462)
+    full = len(renderer._pillow_jpeg(surface, 30, turbojpeg.SAMP_444))
+    quarter = len(renderer._pillow_jpeg(surface, 30, turbojpeg.SAMP_420))
+    if full == quarter:
+        pytest.skip("grating encodes the same size at 4:4:4 and 4:2:0")
+    limit = (full + quarter) // 2              # between the two: only 4:2:0 fits
+    data = renderer.encode_jpeg(surface, max_size=limit)
+    assert len(data) <= limit and _sampling(data)[0] == (2, 2)
+
+
+def test_a_frame_too_big_at_full_colour_still_fits_in_420() -> None:
+    """4:4:4 frames are larger; one that is over the panel's ceiling even at
+    q=30 retries in 4:2:0 rather than shipping a frame the firmware drops
+    (#251).  MUTATION CHECK: drop the 4:2:0 attempts and the payload comes back
+    over the limit."""
+    _needs_turbojpeg()
+    from trcc.adapters.render import turbojpeg
     from trcc.adapters.render.qt import QtRenderer
 
     renderer = QtRenderer()
-    surface = QImage(64, 64, QImage.Format_RGB32)
-    surface.fill(Qt.GlobalColor.red)
+    surface = _grating(renderer, 1920, 462)
+    encoder = turbojpeg.load()
+    assert encoder is not None
+    full = len(encoder.encode(surface, 30, turbojpeg.SAMP_444))
+    quarter = len(encoder.encode(surface, 30, turbojpeg.SAMP_420))
+    limit = (full + quarter) // 2              # between the two: only 4:2:0 fits
+    data = renderer.encode_jpeg(surface, max_size=limit)
+    assert len(data) <= limit and _sampling(data)[0] == (2, 2)
 
-    for quality in (95, 75, 45, 30):
-        payload = renderer.encode_jpeg(surface, quality=quality, max_size=0)
-        sampling = _jpeg_sampling_factors(payload)
-        assert sampling and all(h == 1 and v == 1 for h, v in sampling), (
-            f"q={quality}: JPEG sampling={sampling}, expected 4:4:4 (1x1 each); "
-            f"subsampled chroma smears a saturated overlay edge on the panel"
-        )
+
+def test_a_premultiplied_frame_gets_the_colours_the_rgb565_panels_get() -> None:
+    """A frame painted with transparency is premultiplied.  ``encode_rgb565``
+    converts to ``Format_RGB32`` first so such a pixel is not darkened, and the
+    JPEG path now does the same -- measured 2026-11-11: Qt's own JPEG writer
+    gave (99, 60, 19) for a half-transparent (200, 120, 40), the RGB32 rule
+    (199, 120, 41), so JPEG and RGB565 panels had disagreed.  MUTATION CHECK:
+    skip the ``Format_RGB32`` conversion in ``TurboJpeg.encode`` and the pixel
+    darkens to Qt's old values."""
+    _needs_turbojpeg()
+    from PySide6.QtGui import QColor, QImage
+
+    from trcc.adapters.render import turbojpeg
+
+    surface = QImage(64, 64, QImage.Format.Format_ARGB32_Premultiplied)
+    surface.fill(QColor(200, 120, 40, 128))
+    encoder = turbojpeg.load()
+    assert encoder is not None
+    ours = QColor(QImage.fromData(encoder.encode(surface, 95)).pixel(32, 32))
+    rgb32 = QColor(surface.convertToFormat(QImage.Format.Format_RGB32).pixel(32, 32))
+    assert max(abs(ours.red() - rgb32.red()), abs(ours.green() - rgb32.green()),
+               abs(ours.blue() - rgb32.blue())) <= 3, (ours.getRgb(), rgb32.getRgb())
+
+
+@pytest.mark.parametrize(("packaged", "bundled", "found", "expected"), [
+    ("/nix/store/x/libturbojpeg.so.0", "turbojpeg.dll", "libturbojpeg.so.0",
+     "/nix/store/x/libturbojpeg.so.0"),
+    (None, "libturbojpeg.0.dylib", "libturbojpeg.so.0", "<bundle>/libturbojpeg.0.dylib"),
+    (None, None, "libturbojpeg.so.0", "libturbojpeg.so.0"),
+    (None, None, None, None),
+])
+def test_the_library_is_looked_for_packaged_then_bundled_then_system(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path, packaged: str | None,
+        bundled: str | None, found: str | None, expected: str | None) -> None:
+    """The path a package wrote in (NixOS) wins; then the copy a frozen app
+    ships in PyInstaller's bundle folder (Windows and macOS installers --
+    find_library never searches it on macOS); then find_library.
+    MUTATION CHECK: drop the bundle look-up and the installers' row fails;
+    ask find_library first and the bundle row fails."""
+    import ctypes.util
+    import sys
+
+    from trcc.adapters.render import turbojpeg
+
+    monkeypatch.setattr(turbojpeg, "LIBRARY", packaged)
+    monkeypatch.setattr(ctypes.util, "find_library", {"turbojpeg": found}.get)
+    if bundled is not None:
+        (tmp_path / bundled).write_bytes(b"")
+        monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    else:
+        monkeypatch.delattr(sys, "_MEIPASS", raising=False)
+
+    answer = turbojpeg._library()
+    assert answer == (expected.replace("<bundle>", str(tmp_path)) if expected else None)

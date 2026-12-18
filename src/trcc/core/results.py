@@ -91,6 +91,9 @@ class ConnectionIssuesResult(Result):
     have happened before the UI subscribed.
     """
     issues: list[ConnectResult] = field(default_factory=list)
+    # Why the device scan itself failed (no libusb, say), or "": then no
+    # device was found to fail, and ``issues`` alone would read as "all fine".
+    scan_error: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +182,9 @@ class SensorInfoEntry:
     category: str
     unit: str
     label: str = ""
+    #: What it measures, in plain words -- a picker's tooltip
+    #: (``SensorReading.explanation``).
+    explanation: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,6 +278,28 @@ class VideoDurationResult(Result):
     """
     path: str = ""
     duration_ms: int = 0
+    #: The source's own size, from the same probe -- what a trimmer's preview
+    #: composes by.  0 when unknown.
+    width: int = 0
+    height: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ClipPreviewResult(Result):
+    """The trimmer's preview, as the App runs it (``PreviewClip``,
+    ``TickClipPreview``, ``StopClipPreview``).
+
+    ``image`` is the JPEG to show now, already composed and shrunk into the
+    preview box; ``b""`` means keep the picture on screen.  ``shown`` is that
+    frame's 0-based place in the playing range, and ``active`` says whether a
+    preview or a still is still in progress -- the window's timer stops when
+    it is not.  ``message`` says why a preview ended with no picture -- an
+    Apple video on an ffmpeg without HEVC, and how to get one that has it.
+    """
+    token: str = ""
+    image: bytes = field(default=b"", repr=False)
+    shown: int = 0
+    active: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,6 +340,29 @@ class ThemeResult(Result):
     #: module is off -- "" when none.  The theme shows its mask and readings
     #: meanwhile; every UI says so.
     needs_module: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class CreateThemeResult(Result):
+    """What ``CreateTheme`` showed, and which of the given files it still reads.
+
+    ``reads`` is filled on a failure too: a video that started plays on when
+    a later step refuses, so a caller that staged it must still keep it.
+    """
+    key: str = ""
+    #: The background was a video (it plays), not a picture.
+    animated: bool = False
+    #: The panel's canvas, 0 x 0 when the device reports none.
+    width: int = 0
+    height: int = 0
+    #: The given files the panel still reads -- the video it plays.  Every
+    #: other given file was copied (a picture, a mask), or never used.
+    reads: tuple[str, ...] = ()
+    #: Where it was saved, when it was given a name.
+    theme_path: str = ""
+    #: The save was refused only because a theme of that name exists -- a UI
+    #: offers to overwrite, as it does for ``SaveTheme``.
+    target_exists: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -567,7 +618,6 @@ class VideoStatusResult(Result):
     cursor: int | None = None
     frame_count: int | None = None
     fps: int | None = None
-    loop: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -682,6 +732,10 @@ class SensorsResult(Result):
 class SetupResult(Result):
     exit_code: int = 0
     warnings: list[str] = field(default_factory=list)
+    #: The commands that would bring an ffmpeg playing Apple (HEVC) video,
+    #: when this one cannot and the platform knows how -- what a terminal UI
+    #: offers to run (``InstallFullFfmpeg``); "" when there is nothing to offer.
+    full_ffmpeg: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -828,6 +882,19 @@ class LcdSnapshotResult(Result):
     #: The module drawing the background, by its title -- "" unless
     #: ``display_source`` is ``"module"``.
     module_title: str = ""
+    #: The module in a box over the theme (``SetInset``) -- its key and its
+    #: title, the corner and the size, as ``InsetCorner`` / ``InsetSize``
+    #: name them; all "" when the panel has no box.
+    inset_module: str = ""
+    inset_title: str = ""
+    inset_corner: str = ""
+    inset_size: str = ""
+    #: Whether the box is drawn over the metrics (``SetInset.over_metrics``).
+    inset_over_metrics: bool = False
+    #: The picture or video the user chose to fill the panel (a cloud
+    #: background is one), or None -- the theme's own, the media player and a
+    #: module are not a file.  Every UI's background browser lights it.
+    background_file: str | None = None
     #: What the media player plays -- a local file or a web URL -- or None.
     media_player_uri: str | None = None
     #: The device's screencast region on screen, cast or not (the theme's, or
@@ -1008,12 +1075,6 @@ class SeekVideoResult(Result):
 
 
 @dataclass(frozen=True, slots=True)
-class LoopVideoResult(Result):
-    key: str = ""
-    loop: bool = True
-
-
-@dataclass(frozen=True, slots=True)
 class DeleteThemeResult(Result):
     theme_name: str = ""
     path: str = ""
@@ -1179,6 +1240,9 @@ class OverlayElementEntry:
     format: str = OVERLAY_DEFAULT_FORMAT
     show_unit: bool = True
     source: str = OVERLAY_DEFAULT_CLOCK_SOURCE
+    ref: str = ""
+    width: int = 0
+    height: int = 0
 
 
 @dataclass(frozen=True, slots=True)

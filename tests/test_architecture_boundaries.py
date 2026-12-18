@@ -57,7 +57,8 @@ _GUARDED_TREES = ("trcc/core", "trcc/services")
 # rather than convention.  (PM refactor increment 5.)
 _PRESENTATION_TREE = "trcc/ui/presentation"
 _PRESENTATION_FORBIDDEN_PREFIXES = (
-    "trcc.adapters", "trcc.app", "trcc._boot",
+    "trcc.adapters", "trcc.app", "trcc.module_catalog",
+    "trcc.orientation_reload", "trcc._boot",
     "trcc.ui.gui", "trcc.ui.qtgui", "trcc.ui.cli", "trcc.ui.api",
 )
 
@@ -387,7 +388,7 @@ def test_only_the_platform_builds_a_transport() -> None:
 
     A stand-in platform (``MockPlatform``, the dev mock) scripts the USB seam by
     overriding the platform's openers, so a transport built anywhere else
-    reaches REAL hardware from a mock run.  ``App.attach`` built the HID
+    reaches REAL hardware from a mock run.  ``Connections.attach`` built the HID
     output-report transport itself: a dev mock whose ordinary handshake failed
     on a firmware-4.07 panel retried on a real hidapi handle.
     """
@@ -475,6 +476,26 @@ def test_commands_invalidate_the_scene_only_through_the_seam() -> None:
         "Renderer:\n" + "\n".join(offenders)
     )
 
+
+def test_every_program_the_video_tool_runs_hides_its_console() -> None:
+    """Each ``subprocess.run`` / ``Popen`` in ``adapters/media`` -- the
+    ``VideoTool``'s ffmpeg -- passes ``creationflags``
+    (``SUBPROCESS_NO_WINDOW``).  Before the port, three of its programs did
+    not, and each flashed a console on Windows: a video load, a web stream,
+    and every cloud tile.
+
+    MUTATION CHECK: drop ``creationflags`` from any one call and this names it.
+    """
+    offenders = []
+    for path in sorted((_SRC / "trcc" / "adapters" / "media").rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("run", "Popen")
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "subprocess"
+                    and not any(k.arg == "creationflags" for k in node.keywords)):
+                offenders.append(f"{path.relative_to(_SRC)}:{node.lineno}")
+    assert offenders == []
 
 def test_os_path_confined_to_zip_slip_normalisation() -> None:
     """CLAUDE.md Code Style: prefer pathlib; ``os.path`` only where a lexical
@@ -573,7 +594,8 @@ MAX_CROSS_SKIN = 4
 #: (gui, via lcd_presentation_model) was always gui-only and always hidden.
 #: The same blind spot misread the new qt_background as qtgui's alone, when
 #: both skins reach it through qt_rgb_page and qt_ram_access.
-MAX_SINGLE_SKIN_SHARED = 9     # 9 → 8 (2026-10-02): qtgui picks LED pages via led_display
+MAX_SINGLE_SKIN_SHARED = 7     # 8 → 7 (2026-11-10): theme_settings and the Settings
+#   panel serve gui AND hudgui; 9 → 8 (2026-10-02): qtgui picks LED pages via led_display
 
 
 def test_no_skin_reaches_into_another_skin() -> None:
@@ -1163,7 +1185,11 @@ _FS_MODULES = frozenset({"shutil", "zipfile", "tarfile", "tempfile"})
 KNOWN_FS_IO: dict[str, int] = {
     "trcc/core/_safe.py": 3,
     "trcc/core/commands/_helpers.py": 7,
-    "trcc/core/commands/device.py": 12,
+    # device.py's 12, split with it on 2026-11-17: the same calls, by concern.
+    "trcc/core/commands/background.py": 3,
+    "trcc/core/commands/frames.py": 3,
+    "trcc/core/commands/overlay.py": 4,
+    "trcc/core/commands/video.py": 2,
     # 32 -> 23.  The file was half-migrated in place: 23 calls already went
     # through ``app.themes`` while 32 went around it.  What moved answered a
     # STORAGE question — writing a theme's manifest and grid tile
@@ -1198,14 +1224,17 @@ KNOWN_FS_IO: dict[str, int] = {
     # 25 -> 23 on 2026-10-06: ExportConfig / ImportConfig DELETED (their
     # json.dump write and json.load read went with them) -- the import was a
     # local file-read hole through the theme download.
-    "trcc/core/commands/theme.py": 23,
+    # 23 -> 22 on 2026-11-13: LoadTheme resolves the theme's path once
+    # (03d30f62) -- the old body called ``theme.path.resolve()`` twice for the
+    # same string, once to persist it and once to report it.
+    "trcc/core/commands/theme.py": 22,
     "trcc/core/libraries.py": 1,
     "trcc/core/toolchain.py": 2,
     "trcc/services/_dc.py": 3,
     "trcc/services/cloud_theme.py": 5,
     "trcc/services/display.py": 4,
     "trcc/services/first_run.py": 5,
-    "trcc/services/media.py": 3,  # _ffmpeg_available probed PATH by hand (2026-10-06)
+    "trcc/services/media.py": 2,  # the ffmpeg decode moved to its adapter (2026-11-05)
     "trcc/services/migration.py": 13,
     "trcc/services/overlay.py": 2,
     "trcc/services/settings.py": 4,
@@ -1823,6 +1852,9 @@ _UI_ADAPTER_COMPOSITION_ROOTS: frozenset[tuple[str, str]] = frozenset({
     # qtgui's launcher, the twin of the gui's above: it turns "this host" into a
     # Platform, which ``run`` needs to end the process (``hard_exit``).
     ("trcc/ui/qtgui/__init__.py", "trcc.adapters.system"),
+    # hudgui's launcher, the third twin -- on its face in the composition root
+    # (``HudUI.launch``), so ``trcc hud`` reaches no skin to start one.
+    ("trcc/ui/_uis.py", "trcc.adapters.system"),
     ("trcc/ui/cli/main.py", "trcc.adapters.infra.logging"),
     # 2026-10-16: ``trcc service`` is the entry point of ANOTHER process --
     # Windows' SYSTEM service (SCSI + PawnIO for a non-elevated App).  It
@@ -2285,7 +2317,9 @@ def test_path_home_baseline_has_no_slack() -> None:
 # already answers on `OrientationChanged`.  Both its callers were Qt skins
 # re-deciding a rotation the App had just decided, so the Query went with them.
 KNOWN_DIRECT_EXECUTE: dict[str, int] = {
-    "trcc/core/commands/device.py": 5,
+    # device.py's 5, split with it on 2026-11-17: the same sites, by concern.
+    "trcc/core/commands/background.py": 1,
+    "trcc/core/commands/connection.py": 4,
     "trcc/core/commands/theme.py": 6,
 }
 
@@ -2701,3 +2735,35 @@ def test_a_shared_wording_is_written_in_one_place(literal: str, home: str) -> No
     the file."""
     others = _literal_sites(literal, _SRC) - {home} - _SKIN_FONT_FILES
     assert others == set(), f"{literal} is typed out again -- import it from {home}"
+
+
+# ── The App answers everything its proxy does ────────────────────────────────
+#
+# A UI holds an App in-process and an ``AppProxy`` against the shared App, and
+# calls the members they share without knowing which it has.  ``CommandBus`` is
+# most of that surface; ``start_session``, ``discover_and_connect`` and
+# ``close`` are the rest, and nothing declared them.  The App split
+# (refactor/app-collaborators) moved ``discover_and_connect`` into
+# ``Connections`` and pointed the gui splash at ``app.connections`` -- which a
+# proxy has not got -- so ``trcc gui`` died at its splash against the shared
+# App on 2026-11-29, on his panel, while every test (each one in-process) was
+# green.
+
+
+def test_the_app_answers_everything_its_proxy_does(fake_platform) -> None:
+    """MUTATION CHECK: drop ``App.discover_and_connect`` -- this names it."""
+    import inspect
+
+    from trcc.app import App
+    from trcc.proxy import AppProxy
+
+    shared = {name for name, _ in inspect.getmembers(AppProxy)
+              if not name.startswith("_")}
+    probe = App(fake_platform)
+    try:
+        missing = sorted(name for name in shared if not hasattr(probe, name))
+    finally:
+        probe.close()
+    assert missing == [], (
+        f"AppProxy answers {missing} and the App does not: a UI that holds an "
+        "in-process App calls these too -- keep them on the App's own surface")

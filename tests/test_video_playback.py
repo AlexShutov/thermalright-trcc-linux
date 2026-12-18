@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from trcc.adapters.media.ffmpeg import FfmpegTool
 from trcc.adapters.theme.filesystem import FileContentStore
 from trcc.app import App
 from trcc.core.commands import (
@@ -35,11 +36,11 @@ from trcc.core.models import (
     FitMode,
     Kind,
     ProductInfo,
-    RawFrame,
     Theme,
+    VideoDecodeRequest,
     Wire,
 )
-from trcc.core.ports import FrameSource, Renderer
+from trcc.core.ports import Renderer
 from trcc.core.protocol import get_profile
 from trcc.core.toolchain import present
 from trcc.services.background import BackgroundSlot
@@ -47,10 +48,10 @@ from trcc.services.display import DisplayService
 from trcc.services.media import (
     MediaService,
     Playback,
-    VideoDecoder,
 )
 from trcc.services.overlay import OverlayService
 from trcc.services.settings import Settings
+from trcc.services.source_driver import cadence_owner
 
 from .conftest import FakePaths, FakePlatform, renderable_theme, show_a_theme
 
@@ -454,7 +455,7 @@ def test_stop_video_publishes_event_only_when_was_playing(
 
 def test_stop_video_idempotent_on_unattached_device(app: App) -> None:
     """StopVideo on an unattached device succeeds (no transport touched)."""
-    result = app.dispatch(StopVideo(key="dead:beef"))
+    result = app.dispatch(StopVideo(key="87cd:70db"))
     assert result.ok is True
 
 
@@ -507,16 +508,15 @@ def test_stop_video_keep_override_unloads_but_keeps_the_persisted_path(
 ) -> None:
     """Teardown stops playback without wiping the user's chosen background;
     a plain stop still clears it (#271)."""
-    connected_app.settings.set_background_path(_KEY, str(video_file))
-    connected_app.dispatch(PlayVideo(key=_KEY, path=video_file))
+    connected_app.dispatch(PlayVideo(key=_KEY, path=video_file))   # records the choice
     assert connected_app.media.playback(_KEY) is not None
 
     connected_app.dispatch(StopVideo(key=_KEY, keep_override=True))
     assert connected_app.media.playback(_KEY) is None
-    assert connected_app.settings.for_device(_KEY).background_path == str(video_file)
+    assert connected_app.settings.for_device(_KEY).chosen_file == str(video_file)
 
     connected_app.dispatch(StopVideo(key=_KEY))
-    assert connected_app.settings.for_device(_KEY).background_path is None
+    assert connected_app.settings.for_device(_KEY).chosen_file is None
 
 
 # ── DisplayService playback-override path ────────────────────────────
@@ -603,7 +603,7 @@ def test_display_resolves_background_from_playback_when_present(
 ) -> None:
     """A loaded playback overrides the theme's background."""
     renderer = _RecordingRenderer()
-    media = MediaService()
+    media = MediaService(video_tool=FfmpegTool())
     media._playbacks[_KEY] = Playback(
         frames=[_encoded_frame(0xFF000000)],
         fps=15,
@@ -643,7 +643,7 @@ def test_display_resolves_background_from_playback_when_present(
 def test_display_falls_back_to_theme_when_no_playback(tmp_home: Path) -> None:
     """When MediaService has no Playback for the device, theme background loads."""
     renderer = _RecordingRenderer()
-    media = MediaService()   # empty — no playbacks
+    media = MediaService(video_tool=FfmpegTool())   # empty — no playbacks
     display = DisplayService(
         renderer=renderer,
         themes=FileContentStore(),
@@ -683,22 +683,27 @@ def test_display_falls_back_to_theme_when_no_playback(tmp_home: Path) -> None:
     assert open_calls, "Static background should be loaded via open_image"
 
 
-# ── VideoDecoder zero-dim guard ──────────────────────────────────────
+# ── the ffmpeg decode: its size guard, its scale, its frames ─────────
 
 
-class _FakeProc:
-    """Stand-in for subprocess.run's CompletedProcess."""
+def decode_all(request: VideoDecodeRequest, tool: FfmpegTool | None = None) -> list[bytes]:
+    """*request* decoded to the end through the tool -- the frames, or
+    ``ThemeError``.  What ``load_video`` does, without waiting on just two."""
+    frames: list[bytes] = []
+    decode = (tool or FfmpegTool()).decode(request, frames, on_done=_nothing)
+    decode.wait_done()
+    if decode.error:
+        raise ThemeError(f"ffmpeg decode failed: {decode.error}")
+    return frames
 
-    returncode = 0
-    stderr = b""
 
-    def __init__(self, stdout: bytes) -> None:
-        self.stdout = stdout
+def _nothing() -> None:
+    return None
 
 
 class _FakeFfmpeg:
     """``subprocess.Popen`` standing in for ffmpeg: *output* on stdout, then
-    exit *code* -- the shape ``BackgroundDecode`` reads (``read1``, stderr
+    exit *code* -- the shape ``FfmpegDecode`` reads (``read1``, stderr
     lines, ``wait``).  Records each command it was started with."""
 
     def __init__(self, output: bytes, code: int = 0, stderr: bytes = b"") -> None:
@@ -727,13 +732,9 @@ def test_video_decoder_rejects_zero_dimension(
     clip = tmp_home / "clip.mp4"
     clip.write_bytes(b"\x00\x00\x00\x18ftypmp42")
     monkeypatch.setattr("trcc.core.toolchain.present", lambda tool: True)
-    monkeypatch.setattr(
-        "trcc.services.media.subprocess.run",
-        lambda *a, **k: _FakeProc(b""),
-    )
 
     with pytest.raises(ThemeError, match="width and height must both be positive"):
-        VideoDecoder(clip, size=(0, 480)).decode()
+        decode_all(VideoDecodeRequest(clip, size=(0, 480), fps=15))
 
 
 @pytest.mark.parametrize(("fit_within", "rescale"), [
@@ -750,10 +751,10 @@ def test_a_4k_user_video_decodes_at_the_largest_size_a_fit_mode_draws(
     clip = tmp_home / "clip.mp4"
     clip.write_bytes(b"\x00\x00\x00\x18ftypmp42")
     monkeypatch.setattr("trcc.core.toolchain.present", lambda tool: True)
-    monkeypatch.setattr("trcc.services.media._probe_video_size", lambda path: (3840, 2160))
     ffmpeg = _FakeFfmpeg(_encoded_frame(0xFF102030, 16, 16))
-    monkeypatch.setattr("trcc.services.media.subprocess.Popen", ffmpeg)
-    VideoDecoder(clip, size=None, fit_within=fit_within).decode()
+    monkeypatch.setattr("trcc.adapters.media.ffmpeg.subprocess.Popen", ffmpeg)
+    decode_all(VideoDecodeRequest(clip, size=None, fps=15, fit_within=fit_within,
+                                  native=(3840, 2160)))                     # a 4K source
     (cmd,) = ffmpeg.commands
     assert (cmd[cmd.index("-s"):cmd.index("-s") + 2] if "-s" in cmd else []) == rescale
 
@@ -770,9 +771,9 @@ def test_video_decoder_accepts_valid_dimension(
     clip.write_bytes(b"\x00\x00\x00\x18ftypmp42")
     two = _encoded_frame(0xFF102030, 320, 480) + _encoded_frame(0xFF405060, 320, 480)
     monkeypatch.setattr("trcc.core.toolchain.present", lambda tool: True)
-    monkeypatch.setattr("trcc.services.media.subprocess.Popen", _FakeFfmpeg(two))
+    monkeypatch.setattr("trcc.adapters.media.ffmpeg.subprocess.Popen", _FakeFfmpeg(two))
 
-    frames = VideoDecoder(clip, size=(320, 480)).decode()
+    frames = decode_all(VideoDecodeRequest(clip, size=(320, 480), fps=15))
     assert len(frames) == 2
     assert all(f.startswith(b"\xff\xd8") and f.endswith(b"\xff\xd9") for f in frames)
 
@@ -785,7 +786,7 @@ def _video_display(tmp_home: Path, n_frames: int):
     from trcc.adapters.render.qt import QtRenderer
 
     renderer = QtRenderer()
-    media = MediaService()
+    media = MediaService(video_tool=FfmpegTool())
     media._playbacks[_KEY] = Playback(
         frames=[
             _encoded_frame(0xFF404040 + 0x00404040 * (i % 3))
@@ -998,7 +999,7 @@ def test_rendered_surface_exposes_sent_frame_for_preview(
     from trcc.adapters.render.qt import QtRenderer
 
     renderer = QtRenderer()
-    media = MediaService()
+    media = MediaService(video_tool=FfmpegTool())
     media._playbacks[_KEY] = Playback(
         frames=[_encoded_frame(0xFF5A5A5A)],
         fps=15,
@@ -1049,7 +1050,7 @@ def test_the_background_is_the_frame_without_its_overlay_text(
     from trcc.adapters.render.qt import QtRenderer
 
     renderer = QtRenderer()
-    media = MediaService()
+    media = MediaService(video_tool=FfmpegTool())
     media._playbacks[_KEY] = Playback(frames=[_encoded_frame(0xFF5A5A5A)],
                                       fps=15)
     display = DisplayService(
@@ -1394,7 +1395,7 @@ def test_a_real_gif_decodes_to_many_frames(tmp_home: Path) -> None:
         check=True,
     )
 
-    frames = VideoDecoder(gif, size=(64, 64), fps=5).decode()
+    frames = decode_all(VideoDecodeRequest(gif, size=(64, 64), fps=5))
 
     assert len(frames) == 10, f"expected 10 gif frames, got {len(frames)}"
     playback = Playback(frames=frames, fps=5)
@@ -1436,14 +1437,14 @@ def _count_real_work(app: App, monkeypatch: pytest.MonkeyPatch) -> dict[str, int
     measured instead of a weaker proxy for it.
     """
     n = {"build_frame": 0, "send": 0}
-    _bf, _send = app.display.build_frame, app.send
+    _bf, _send = app.display.build_frame, app.senders.send
     monkeypatch.setattr(
         app.display, "build_frame",
         lambda *a, **k: (n.__setitem__("build_frame", n["build_frame"] + 1),
                          _bf(*a, **k))[1],
     )
     monkeypatch.setattr(
-        app, "send",
+        app.senders, "send",
         lambda *a, **k: (n.__setitem__("send", n["send"] + 1),
                          _send(*a, **k))[1],
     )
@@ -1466,7 +1467,7 @@ def test_a_playing_video_suppresses_the_reactive_theme_render(
     Measured on the mock 320x320 panel before the fix: 40 composites and 40
     sends per 40 ``SensorsUpdated``, identical with and without a video.
 
-    MUTATION CHECK: drop the ``video`` arm of ``_cadence_owner`` and this
+    MUTATION CHECK: drop the ``video`` arm of ``cadence_owner`` and this
     fails having composited.
     """
     from trcc.core.events import SensorsUpdated
@@ -1510,7 +1511,7 @@ def test_a_PAUSED_video_still_gets_the_reactive_render(
     Found by driving it, not by reading it: the naive predicate looks right in
     the source and is wrong on the glass.
 
-    MUTATION CHECK: change ``_cadence_owner``'s video arm to
+    MUTATION CHECK: change ``cadence_owner``'s video arm to
     ``playback is not None`` and this fails having composited nothing.
     """
     from trcc.core.events import SensorsUpdated
@@ -1542,14 +1543,14 @@ def test_the_cadence_owner_names_the_video_exactly_when_the_loop_moves_it(
     no empty playback is registered -- so every combination is pinned here,
     the one that cannot happen today included.
 
-    MUTATION CHECK: give ``_cadence_owner`` back ``not playback.paused`` and
+    MUTATION CHECK: give ``cadence_owner`` back ``not playback.paused`` and
     the empty, unpaused case fails."""
     theme = _write_video_theme(tmp_home, "fact")
     rendering_app.active_themes[_KEY] = FileContentStore().load(theme)
     playback = _playback_for(rendering_app, theme / "Theme.mp4")
     playback.frames, playback.paused = list(frames), paused
 
-    owned = rendering_app._render_observer._cadence_owner(_KEY) == "video"
+    owned = cadence_owner(rendering_app, _KEY) == "video"
 
     assert owned == (_KEY in rendering_app.media.playing()) == (
         bool(frames) and not paused)
@@ -1778,7 +1779,8 @@ def test_the_saved_theme_comes_up_without_its_old_background(
     themeless.settings.set_current_theme(_KEY, str(saved.resolve()))
     old = tmp_home / "old.mp4"
     old.write_bytes(video_file.read_bytes())
-    themeless.settings.set_background_path(_KEY, str(old))
+    from trcc.core.models import VideoBackground
+    themeless.settings.set_background(_KEY, VideoBackground(str(old)))
 
     assert themeless.dispatch(PlayVideo(key=_KEY, path=video_file)).ok
 
@@ -1832,7 +1834,7 @@ def test_a_local_media_player_is_recorded_as_one(
     assert connected_app.dispatch(SetMediaPlayer(key=_KEY, uri=str(video_file))).ok
 
     s = connected_app.settings.for_device(_KEY)
-    assert (s.media_player_uri, s.background_path) == (str(video_file), None)
+    assert (s.chosen_media, s.chosen_file) == (str(video_file), None)
     assert _source(connected_app) == "media"
     assert connected_app.media.playback(_KEY) is not None
 
@@ -1847,7 +1849,7 @@ def test_a_media_player_that_fails_to_play_records_nothing(
     monkeypatch.setattr(MediaService, "load_video", refuse)
 
     assert not connected_app.dispatch(SetMediaPlayer(key=_KEY, uri=str(video_file))).ok
-    assert connected_app.settings.for_device(_KEY).media_player_uri is None
+    assert connected_app.settings.for_device(_KEY).chosen_media is None
 
 
 def test_stop_ends_the_media_player_and_teardown_keeps_it(
@@ -1857,10 +1859,10 @@ def test_stop_ends_the_media_player_and_teardown_keeps_it(
 
     connected_app.dispatch(SetMediaPlayer(key=_KEY, uri=str(video_file)))
     connected_app.dispatch(StopVideo(key=_KEY, keep_override=True))
-    assert connected_app.settings.for_device(_KEY).media_player_uri == str(video_file)
+    assert connected_app.settings.for_device(_KEY).chosen_media == str(video_file)
 
     connected_app.dispatch(StopVideo(key=_KEY))
-    assert connected_app.settings.for_device(_KEY).media_player_uri is None
+    assert connected_app.settings.for_device(_KEY).chosen_media is None
     assert _source(connected_app) == "background"
 
 
@@ -1879,7 +1881,7 @@ def test_clearing_the_media_player_brings_back_the_theme_s_own_video(
     assert connected_app.dispatch(SetMediaPlayer(key=_KEY, uri="")).ok
 
     s = connected_app.settings.for_device(_KEY)
-    assert s.media_player_uri is None
+    assert s.chosen_media is None
     assert [c[1] for c in stub_media][-1] == theme_video, "the theme's video did not resume"
     assert _source(connected_app) == "background"
     assert heard == [_KEY], "clearing was not announced"
@@ -1894,7 +1896,7 @@ def test_clearing_with_no_media_player_leaves_a_background_video_alone(
     connected_app.dispatch(SetMediaPlayer(key=_KEY, uri=""))
 
     assert connected_app.media.playback(_KEY) is not None
-    assert connected_app.settings.for_device(_KEY).background_path == str(video_file)
+    assert connected_app.settings.for_device(_KEY).chosen_file == str(video_file)
 
 
 def test_restore_resumes_the_media_player(
@@ -1909,7 +1911,7 @@ def test_restore_resumes_the_media_player(
     assert connected_app.dispatch(RestoreDeviceState(key=_KEY)).ok
 
     assert connected_app.media.playback(_KEY) is not None
-    assert connected_app.settings.for_device(_KEY).media_player_uri == str(video_file)
+    assert connected_app.settings.for_device(_KEY).chosen_media == str(video_file)
 
 
 def test_a_web_source_is_announced(connected_app: App) -> None:
@@ -1937,7 +1939,7 @@ def test_a_lost_panels_video_writes_nothing_to_the_file_per_frame(
     MUTATION CHECK: put ``log.debug`` back in ``registry.find_product`` ->
     this fails."""
     playback = _playback_for(ticking_app, video_file)
-    ticking_app.release_device(_KEY)            # the transport is gone
+    ticking_app.connections.release_device(_KEY)            # the transport is gone
     caplog.set_level(logging.DEBUG)
 
     def file_warnings() -> list[str]:
@@ -1979,9 +1981,9 @@ def test_a_connecting_panel_warns_once_per_frame_command_but_every_one_shot(
     from trcc.core.models import parse_device_key
 
     _playback_for(ticking_app, video_file)
-    ticking_app.release_device(_KEY)
+    ticking_app.connections.release_device(_KEY)
     vid, pid = parse_device_key(_KEY)[:2]
-    ticking_app.attach(vid, pid)                 # attached, handshake not run yet
+    ticking_app.connections.attach(vid, pid)                 # attached, handshake not run yet
     caplog.set_level(logging.DEBUG)
 
     def warned() -> int:
@@ -2001,19 +2003,43 @@ def test_a_connecting_panel_warns_once_per_frame_command_but_every_one_shot(
     assert warned() == 3
 
 
-# ── Module OVERLAY layer ──────────────────────────────────────────────
+def test_a_video_always_loops() -> None:
+    """The last frame is followed by the first -- every video loops, as the
+    Windows app's player does (``UCBoFangQiKongZhi.Timer_Get_Image`` wraps).
+    The ``LoopVideo`` switch that could make one stop at its end is gone: the
+    C# never had one (his call, 2026-11-05)."""
+    playback = Playback(frames=[_encoded_frame(0xFF000000, 8, 8)] * 3, fps=15)
+    seen = [playback.cursor]
+    for _ in range(4):
+        playback.advance()
+        seen.append(playback.cursor)
+    assert seen == [0, 1, 2, 0, 1]
 
 
-class _OverlaySource(FrameSource):
+def test_a_video_still_decoding_holds_at_what_it_has() -> None:
+    """Not the end of the video, only of what is decoded: wrapping there would
+    restart a video half-read (#264)."""
+    playback = Playback(frames=[_encoded_frame(0xFF000000, 8, 8)] * 2, fps=15,
+                        complete=False)
+    playback.advance()
+    playback.advance()
+    assert playback.cursor == 1
+
+
+# ── Module OVERLAY layer (capability ``overlay``) ─────────────────────
+
+
+class _OverlaySource:
     """A module's overlay picture: returns *frame*, records how often it
-    was asked."""
+    was asked, and whether it was closed."""
 
-    def __init__(self, frame: RawFrame) -> None:
+    def __init__(self, frame: Any) -> None:
         self.name = "overlay"
         self.frame = frame
         self.latest_calls = 0
+        self.closed = False
 
-    def latest(self) -> RawFrame:
+    def latest(self) -> Any:
         self.latest_calls += 1
         return self.frame
 
@@ -2024,7 +2050,7 @@ class _OverlaySource(FrameSource):
 def _overlay_display(tmp_home: Path) -> tuple[_RecordingRenderer, DisplayService]:
     """A DisplayService wired for the overlay tests (theme + media, no bg)."""
     renderer = _RecordingRenderer()
-    media = MediaService()
+    media = MediaService(video_tool=FfmpegTool())
     display = DisplayService(
         renderer=renderer,
         themes=FileContentStore(),
@@ -2047,6 +2073,13 @@ def _overlay_theme(tmp_home: Path) -> Theme:
                  resolution=(320, 320), config={})
 
 
+def _overlay_info() -> ProductInfo:
+    return ProductInfo(vid=0x0402, pid=0x3922, vendor="ALi Corp",
+                       product="LCD", wire=Wire.SCSI, kind=Kind.LCD,
+                       device_type=1, fbl=100, native_resolution=(320, 320),
+                       orientations=(0,))
+
+
 def test_module_overlay_layers_on_top_of_the_theme(tmp_home: Path) -> None:
     """A module's ``overlay`` source is composited ABOVE bg+mask+metrics via
     ``from_raw_rgb24`` -- the theme keeps playing beneath, nothing is evicted."""
@@ -2054,12 +2087,9 @@ def test_module_overlay_layers_on_top_of_the_theme(tmp_home: Path) -> None:
 
     renderer, display = _overlay_display(tmp_home)
     media = display._media
+    info = _overlay_info()
     source = _OverlaySource(RawFrame(data=b"\x00" * (320 * 320 * 3),
                                      width=320, height=320))
-    info = ProductInfo(vid=0x0402, pid=0x3922, vendor="ALi Corp",
-                       product="LCD", wire=Wire.SCSI, kind=Kind.LCD,
-                       device_type=1, fbl=100, native_resolution=(320, 320),
-                       orientations=(0,))
 
     # No overlay yet: a push-less build must NOT go through the raw-pixel path.
     display.build_frame(info=info, theme=_overlay_theme(tmp_home), sensors={},
@@ -2089,16 +2119,13 @@ def test_module_overlay_gap_and_failure_leave_the_theme(tmp_home: Path) -> None:
 
     renderer, display = _overlay_display(tmp_home)
     media = display._media
-    info = ProductInfo(vid=0x0402, pid=0x3922, vendor="ALi Corp",
-                       product="LCD", wire=Wire.SCSI, kind=Kind.LCD,
-                       device_type=1, fbl=100, native_resolution=(320, 320),
-                       orientations=(0,))
+    info = _overlay_info()
     display.build_frame(info=info, theme=_overlay_theme(tmp_home), sensors={},
                         profile=get_profile(100))
     baseline = len([c for c in renderer.calls if c[0] == "from_raw_rgb24"])
 
     class _Gap(_OverlaySource):
-        def latest(self) -> RawFrame:
+        def latest(self) -> Any:
             self.latest_calls += 1
             raise CaptureNotReady("still starting")
 
@@ -2110,7 +2137,7 @@ def test_module_overlay_gap_and_failure_leave_the_theme(tmp_home: Path) -> None:
         "a not-ready overlay must not paint anything"
 
     class _Dead(_OverlaySource):
-        def latest(self) -> RawFrame:
+        def latest(self) -> Any:
             self.latest_calls += 1
             raise OSError("gone for good")
 
@@ -2122,17 +2149,15 @@ def test_module_overlay_gap_and_failure_leave_the_theme(tmp_home: Path) -> None:
         "a dead overlay source must be closed so it stops failing"
 
 
-def test_ending_an_overlay_invalidates_the_wire_bytes(tmp_home: Path) -> None:
-    """Stopping the overlay must NOT serve the previous cached frame that still
-    has the overlay composited in -- ``invalidate_frame_cache`` drops it."""
+def test_ending_an_overlay_drops_the_cached_overlay_frame(tmp_home: Path) -> None:
+    """Stopping the overlay must NOT serve the previous frame that still has
+    the overlay composited in: its layer key disappears, so the wire cache
+    misses and the theme is rebuilt without it."""
     from trcc.core.models import RawFrame
 
     renderer, display = _overlay_display(tmp_home)
     media = display._media
-    info = ProductInfo(vid=0x0402, pid=0x3922, vendor="ALi Corp",
-                       product="LCD", wire=Wire.SCSI, kind=Kind.LCD,
-                       device_type=1, fbl=100, native_resolution=(320, 320),
-                       orientations=(0,))
+    info = _overlay_info()
     theme = _overlay_theme(tmp_home)
 
     # A static theme (no playback, empty sensors) has a STABLE frame picture,
@@ -2141,15 +2166,25 @@ def test_ending_an_overlay_invalidates_the_wire_bytes(tmp_home: Path) -> None:
     source = _OverlaySource(RawFrame(data=b"\x00" * (320 * 320 * 3),
                                      width=320, height=320))
     media.open_overlay(info.key, source)
-    media._playbacks.clear()   # force no playback: a truly static background
     display.build_frame(info=info, theme=theme, sensors={}, profile=get_profile(100))
     assert [c for c in renderer.calls if c[0] == "from_raw_rgb24"]
 
-    display.invalidate_frame_cache(info.key)
+    media.close_overlay(info.key)
+    renderer.calls.clear()
     display.build_frame(info=info, theme=theme, sensors={}, profile=get_profile(100))
-    # After the invalidation the frame is rebuilt WITH the overlay again (source
-    # still active) — the cached bytes must not be silently reused.
-    assert source.latest_calls >= 2
+    assert source.closed
+    assert not [c for c in renderer.calls if c[0] == "from_raw_rgb24"], \
+        "closed overlay must not be served from cached wire bytes"
+
+    # Invalidating the scene rebuilds an active overlay, never reuses its
+    # cached frame.
+    source2 = _OverlaySource(RawFrame(data=b"\x00" * (320 * 320 * 3),
+                                       width=320, height=320))
+    media.open_overlay(info.key, source2)
+    display.build_frame(info=info, theme=theme, sensors={}, profile=get_profile(100))
+    display.invalidate(info.key)
+    display.build_frame(info=info, theme=theme, sensors={}, profile=get_profile(100))
+    assert source2.latest_calls >= 2
 
 
 def test_module_overlay_with_alpha_uses_the_rgba_path(tmp_home: Path) -> None:
@@ -2160,10 +2195,7 @@ def test_module_overlay_with_alpha_uses_the_rgba_path(tmp_home: Path) -> None:
 
     renderer, display = _overlay_display(tmp_home)
     media = display._media
-    info = ProductInfo(vid=0x0402, pid=0x3922, vendor="ALi Corp",
-                       product="LCD", wire=Wire.SCSI, kind=Kind.LCD,
-                       device_type=1, fbl=100, native_resolution=(320, 320),
-                       orientations=(0,))
+    info = _overlay_info()
     rgba = _OverlaySource(RawFrame(data=b"\x00" * (320 * 320 * 4),
                                    width=320, height=320))
     media.open_overlay(info.key, rgba)
@@ -2181,3 +2213,16 @@ def test_module_overlay_with_alpha_uses_the_rgba_path(tmp_home: Path) -> None:
                         profile=get_profile(100))
     assert not [c for c in renderer.calls if c[0] == "from_raw_rgba"], \
         "an opaque RGB24 module overlay must use from_raw_rgb24"
+
+
+def test_an_overlay_owns_the_panel_cadence(connected_app: App) -> None:
+    """A module overlay ticks at its own fps via ``OverlayDriver`` when the
+    theme is static -- before this, overlay frames only moved on the sensor
+    or video cadence."""
+    from trcc.core.models import RawFrame
+    from trcc.services.source_driver import OVERLAY_OWNER, cadence_owner
+
+    source = _OverlaySource(RawFrame(data=b"\x00" * (320 * 320 * 4),
+                                     width=320, height=320))
+    connected_app.media.open_overlay(_KEY, source)
+    assert cadence_owner(connected_app, _KEY) == OVERLAY_OWNER

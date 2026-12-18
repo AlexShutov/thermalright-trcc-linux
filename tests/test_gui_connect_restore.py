@@ -4,7 +4,7 @@
 ``_restore_theme_and_preview`` used to LOAD the saved theme on first connect
 (and a gui-only first-install auto-load before that), while qtgui, the API and
 the daemon each primed their own way or not at all (#148).  Loading is now the
-session's, once, for every UI (``App._prime``, run before any UI hears
+session's, once, for every UI (``PanelPrime.prime``, run before any UI hears
 ``DeviceConnected``); the handler only shows what the device is rendering.
 
 What must survive the move: a restart brings back the saved theme AND the
@@ -22,6 +22,7 @@ import pytest
 from trcc.adapters.render.qt import QtRenderer
 from trcc.app import App
 from trcc.core.commands import ConnectDevice
+from trcc.core.models import VideoBackground
 
 from .mock_platform import MockPlatform
 
@@ -84,7 +85,7 @@ def handler(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from trcc.ui.gui.lcd_handler import LCDHandler
 
     app = App(MockPlatform([_SPEC], tmp_path), renderer=QtRenderer())
-    app.attach(0x0402, 0x3922)
+    app.connections.attach(0x0402, 0x3922)
     assert app.dispatch(ConnectDevice(key=_KEY)).ok
 
     decoded: list[Path] = []
@@ -113,7 +114,7 @@ def test_a_session_restart_replays_the_saved_theme_and_video_background(
     app.settings.set_current_theme(_KEY, str(theme.resolve()))
     video = tmp_path / "my_background.mp4"
     video.write_bytes(b"\x00\x00\x00\x18ftypmp42")      # magic only; decode is stubbed
-    app.settings.set_background_path(_KEY, str(video))
+    app.settings.set_background(_KEY, VideoBackground(str(video)))   # what the last run chose
     assert not app.active_themes, "fixture drift: a restart starts with none"
 
     app.start_session()

@@ -35,7 +35,13 @@ past a dispatch helper (``dispatch_echo(SomeCommand())`` in the CLI,
 (``dispatch(Enable() if on else Disable())`` recorded neither branch).
 
 Usage::
-    PYTHONPATH=src python3 dev/tools/ui_contract.py
+    PYTHONPATH=src python3 dev/tools/ui_contract.py                     # the report
+    PYTHONPATH=src python3 dev/tools/ui_contract.py --max-bypasses N    # gate: one line on a pass
+    PYTHONPATH=src python3 dev/tools/ui_contract.py --max-bypasses N --report
+
+A gate run prints the whole report only when it fails (or with ``--report``):
+on every green ``ci_local`` and CI run it was ~50 lines nobody read, burying
+the one that mattered.
 """
 from __future__ import annotations
 
@@ -62,6 +68,7 @@ _UIS = {
     "api": _UI_ROOT / "api",
     "gui": _UI_ROOT / "gui",
     "qtgui": _UI_ROOT / "qtgui",
+    "hudgui": _UI_ROOT / "hudgui",
 }
 
 
@@ -157,12 +164,108 @@ def reach_by_command(
                     seen = node.name
                 if seen in reach:
                     reach[seen].add(ui)
+    if uis is None:
+        for ui, names in _shared_reach(set(reach)).items():
+            for name in names:
+                reach[name].add(ui)
     if not any(reach.values()):
         raise SystemExit(
             f"reach collector found no Command referenced by any of "
             f"{sorted(uis or _UIS)} — the UI roots are wrong or empty."
         )
     return reach
+
+
+#: What a skin calls to show module pages (``ui/_module_faces.module_page``).
+_PAGE_HOST_CALL = "module_page"
+
+
+def _hosts_module_pages(tree: ast.AST) -> bool:
+    """Whether a file shows module pages -- calls ``module_page(...)``."""
+    return any(isinstance(node, ast.Call)
+               and _PAGE_HOST_CALL in (getattr(node.func, "id", None),
+                                       getattr(node.func, "attr", None))
+               for node in ast.walk(tree))
+
+
+def _module_page_files(anchor: Path) -> set[str]:
+    """Every module's page file -- each ``modules/<key>/ui/<PAGE_FACE>/`` file
+    but its package door.
+
+    A GUI loads a module's page by NAME (``module_page(key)`` ->
+    ``contribution``), never by an import, so following imports found no GUI
+    that uses one: its Commands read as reached by no UI, and the shared
+    pieces it stands on (``ui/tile_grid``) as serving one.  A GUI that calls
+    ``module_page`` uses every module's page -- each module it runs.
+    """
+    from trcc.ui._module_faces import PAGE_FACE
+    return {_module_name(path, anchor)
+            for path in sorted((_SRC / "modules").glob(f"*/ui/{PAGE_FACE}/*.py"))
+            if path.name != "__init__.py"}
+
+
+def _shared_reach(contract: set[str]) -> dict[str, set[str]]:
+    """What each skin reaches THROUGH the shared ``ui/`` modules it imports.
+
+    A GUI is only a skin (his rule, 2026-11-10): what a control sends lives
+    once in shared code -- ``ui/presentation/theme_settings.ThemeSettings``,
+    ``clip_preview.ClipPreview`` -- and the skins call it.  Reading the skin
+    trees alone credited those Commands to NO UI, so moving a dispatch into
+    shared code read as the skin losing the capability, and ``ClipPreview``'s
+    three Commands had to be recorded as exceptions by hand.  A skin file that
+    imports a shared module reaches every contract name that module -- or a
+    shared module IT imports -- references.
+    """
+    anchor = _package_anchor(_UI_ROOT)
+    ui_pkg = _module_name(_UI_ROOT, anchor)
+    skins = frozenset(_UIS)
+    named: dict[str, set[str]] = {}         # shared module -> names it references
+    imports: dict[str, set[str]] = {}       # any ui module -> shared modules it imports
+    area_of: dict[str, str] = {}
+    pages = _module_page_files(anchor)
+    for path in layers.files("ui"):
+        this = _module_name(path, anchor)
+        area = _area(layers.logical(this), ui_pkg, skins)
+        if area is None:
+            continue
+        area_of[this] = area
+        found: set[str] = set()
+        deps: set[str] = set()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        if area in skins and _hosts_module_pages(tree):
+            deps |= pages
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                target = _resolve_import(node, this, path.name == "__init__.py")
+                if target and _area(layers.logical(target), ui_pkg, skins) == "shared":
+                    deps.add(target)
+            seen = (node.id if isinstance(node, ast.Name)
+                    else node.name if isinstance(node, ast.alias) else None)
+            if seen in contract:
+                found.add(seen)
+        imports[this] = deps
+        if area == "shared":
+            named[this] = found
+
+    closed: dict[str, set[str]] = {}
+
+    def through(module: str) -> set[str]:
+        """*module*'s names and those of every shared module under it."""
+        if module in closed:
+            return closed[module]
+        closed[module] = set()                  # an import cycle ends here
+        total = set(named.get(module, ()))
+        for dep in imports.get(module, ()):
+            total |= through(dep)
+        closed[module] = total
+        return total
+
+    reached: dict[str, set[str]] = {ui: set() for ui in skins}
+    for module, area in area_of.items():
+        if area in skins:
+            for dep in imports[module]:
+                reached[area] |= through(dep)
+    return reached
 
 
 def dispatched_by(ui: str, reach: dict[str, set[str]]) -> set[str]:
@@ -399,9 +502,13 @@ def mislocated(ui_root: Path | None = None,
     # ``qt_ram_access`` that both skins build on.  Counted direct-only, it
     # read as qtgui's alone (2026-10-10).
     shared_importers: dict[str, set[str]] = {}
+    pages = _module_page_files(anchor) if ui_root == _UI_ROOT else set()
     for path, tree in trees.items():
         this = _module_name(path, anchor)
         src = _area(layers.logical(this), ui_pkg, skins)
+        if src in skins and _hosts_module_pages(tree):
+            for page in pages:
+                consumers.setdefault(page, set()).add(src)
         for node in ast.walk(tree):
             if not isinstance(node, ast.ImportFrom):
                 continue
@@ -963,29 +1070,13 @@ def gate() -> int:
     return 0
 
 
-def main() -> int:
-    if "--gate" in sys.argv:
-        return gate()
-
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--max-bypasses", type=int, default=None, metavar="N",
-                    help="exit non-zero if the total contract bypass count "
-                         "exceeds N.  A ratchet, like MAX_SILENT: a UI that "
-                         "reaches past the Command bus for something new "
-                         "fails the build, and fixing one lets you lower N.")
-    ap.add_argument("--max-cross", type=int, default=None, metavar="N",
-                    help="exit non-zero if more than N UI->UI reaches are "
-                         "flagged (a skin naming another skin, or shared "
-                         "infrastructure naming a skin).  0 today.")
-    args = ap.parse_args()
-    commands, queries = contract_classes()
-    reach = reach_by_command()
+def _print_report(commands: set[str], queries: set[str],
+                  surfaces: list[UiSurface], edges: list[CrossEdge],
+                  stranded: list[tuple[str, int, str]]) -> None:
+    """The whole audit, section by section -- what a person reads."""
     print(f"{_B}Command-surface completeness audit{_RST}")
     print(f"  contract = {len(commands)} Command(s) + {len(queries)} Query(ies) "
           f"= {len(commands) + len(queries)} + read-only port properties\n")
-
-    surfaces = [scan_ui(name, root, dispatched_by(name, reach))
-                for name, root in _UIS.items() if root.is_dir()]
     for surface in surfaces:
         _print_ui(surface)
 
@@ -1010,27 +1101,64 @@ def main() -> int:
         print(f"  {_G}none — every service/adapter a GUI reaches, cli/api reach too{_RST}")
 
     _print_observe(event_reach())
-    edges = cross_edges()
-    stranded = mislocated()
     _print_cross(edges, stranded)
 
+
+def main() -> int:
+    if "--gate" in sys.argv:
+        return gate()
+
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--max-bypasses", type=int, default=None, metavar="N",
+                    help="exit non-zero if the total contract bypass count "
+                         "exceeds N.  A ratchet, like MAX_SILENT: a UI that "
+                         "reaches past the Command bus for something new "
+                         "fails the build, and fixing one lets you lower N.")
+    ap.add_argument("--max-cross", type=int, default=None, metavar="N",
+                    help="exit non-zero if more than N UI->UI reaches are "
+                         "flagged (a skin naming another skin, or shared "
+                         "infrastructure naming a skin).  0 today.")
+    ap.add_argument("--report", action="store_true",
+                    help="print the whole report even when the gates pass "
+                         "(a run with no gate flag always prints it).")
+    args = ap.parse_args()
+    commands, queries = contract_classes()
+    reach = reach_by_command()
+    surfaces = [scan_ui(name, root, dispatched_by(name, reach))
+                for name, root in _UIS.items() if root.is_dir()]
+    edges = cross_edges()
+    stranded = mislocated()
     total = sum(len(s.service_imports) + len(s.adapter_imports)
                 for s in surfaces)
-    print(f"\n{_B}total contract bypasses:{_RST} {total}")
-    flagged = len([e for e in edges if e.kind])
-    if args.max_cross is not None and flagged > args.max_cross:
-        print(f"{_R}FAIL{_RST} — {flagged} UI->UI reach(es) exceeds the "
-              f"--max-cross ceiling of {args.max_cross}.  A skin is reaching "
-              f"into another skin, or shared infrastructure has learned who "
-              f"its consumers are; both are inversions of the layering.")
-        return 1
+    crossing = len([e for e in edges if e.kind])
+
+    failures: list[str] = []
+    if args.max_cross is not None and crossing > args.max_cross:
+        failures.append(
+            f"{crossing} UI->UI reach(es) exceeds the --max-cross ceiling of "
+            f"{args.max_cross}.  A skin is reaching into another skin, or "
+            f"shared infrastructure has learned who its consumers are; both "
+            f"are inversions of the layering.")
     if args.max_bypasses is not None and total > args.max_bypasses:
-        print(f"{_R}FAIL{_RST} — {total} bypass(es) exceeds the "
-              f"--max-bypasses ceiling of {args.max_bypasses}.  A UI is "
-              f"reaching past the Command bus; route it through a Command "
-              f"or lower the ceiling if you fixed one.")
-        return 1
-    return 0
+        failures.append(
+            f"{total} bypass(es) exceeds the --max-bypasses ceiling of "
+            f"{args.max_bypasses}.  A UI is reaching past the Command bus; "
+            f"route it through a Command or lower the ceiling if you fixed one.")
+
+    gated = args.max_bypasses is not None or args.max_cross is not None
+    if failures or args.report or not gated:
+        _print_report(commands, queries, surfaces, edges, stranded)
+        print(f"\n{_B}total contract bypasses:{_RST} {total}")
+    for failure in failures:
+        print(f"{_R}FAIL{_RST} — {failure}")
+    if gated and not failures:
+        checked = [f"{count} {what} (limit {limit})" for count, what, limit in
+                   ((total, "bypass(es)", args.max_bypasses),
+                    (crossing, "UI->UI reach(es)", args.max_cross))
+                   if limit is not None]
+        print(f"ui contract: {', '.join(checked)} -- ok  "
+              f"(--report for the full audit)")
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":

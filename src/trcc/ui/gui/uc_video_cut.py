@@ -19,7 +19,6 @@ dispatches ``ExportVideoClip``; progress arrives back through
 from __future__ import annotations
 
 import logging
-import subprocess
 from functools import partial
 from pathlib import Path
 
@@ -36,7 +35,6 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QLabel, QProgressBar, QWidget
 
-from ...core import toolchain
 from ...core.logs import per_frame
 from ...core.models import (
     CUTTER_DEFAULT_FPS,
@@ -44,10 +42,11 @@ from ...core.models import (
     VideoExportRequest,
     panel_asset_dims,
 )
-from ...core.models import SUBPROCESS_NO_WINDOW as _NO_WINDOW
 from ...core.models import (
     ZT_MAX_DURATION_MS as MAX_DURATION_MS,
 )
+from ...core.ports import CommandBus
+from ...core.results import VideoDurationResult
 from ..presentation.clip_preview import ClipPreview
 from .assets import Assets
 from .base import make_icon_button
@@ -129,14 +128,13 @@ class UCVideoCut(QWidget):
     export_requested = Signal(int, int, int, object, int)
     video_cut_done = Signal(str)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, app: CommandBus):
         super().__init__(parent)
+        log.debug("__init__: app=%s", app)
         self.setFixedSize(PANEL_W, PANEL_H)
 
         # State
         self._video_path = None
-        self._total_frames = 0
-        self._fps = 30.0
         self._duration_ms = 0
         self._target_w = 0
         self._target_h = 0
@@ -157,10 +155,11 @@ class UCVideoCut(QWidget):
         self._end_ms = 0
         self._dragging = None  # 'start' or 'end'
 
-        # Preview state.  ClipPreview owns the ffmpeg; the timer only picks
-        # up what it has written -- frames while playing, else one still.
+        # Preview state.  The App runs the preview's ffmpeg (ClipPreview asks
+        # it); the timer only picks up what it has ready -- frames while
+        # playing, else one still.
         self._preview_pixmap = None
-        self._clip = ClipPreview()
+        self._clip = ClipPreview(app)
         self._preview_timer = QTimer(self)
         self._preview_timer.timeout.connect(self._preview_tick)
         self._previewing = False
@@ -203,6 +202,20 @@ class UCVideoCut(QWidget):
         self._lbl_info.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._lbl_info.setStyleSheet("color: #888; font-size: 9pt; background: transparent;")
         self._lbl_info.setVisible(False)
+
+        # Why the preview shows nothing, over the empty picture: wrapped, as
+        # the way to fix it is a whole command line, and selectable so it can
+        # be copied (an Apple video on an ffmpeg without HEVC).
+        self._lbl_preview_error = QLabel("", self)
+        self._lbl_preview_error.setGeometry(PREVIEW_X + 20, PREVIEW_Y + 20,
+                                            PREVIEW_W - 40, PREVIEW_H - 40)
+        self._lbl_preview_error.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_preview_error.setWordWrap(True)
+        self._lbl_preview_error.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._lbl_preview_error.setStyleSheet(
+            "color: #ddd; font-size: 10pt; background: transparent;")
+        self._lbl_preview_error.setVisible(False)
 
         # Progress bar
         self._progress = QProgressBar(self)
@@ -364,64 +377,19 @@ class UCVideoCut(QWidget):
     # Video loading and preview
     # =========================================================================
 
-    def load_video(self, path):
-        """Load a video file for trimming."""
+    def load_video(self, path, probe: VideoDurationResult) -> None:
+        """Load a video file for trimming -- *probe* is the App's answer
+        (``ProbeVideoDuration``): its length and its size."""
+        log.info("load_video: %s probed ok=%s %d ms %dx%d", path, probe.ok,
+                 probe.duration_ms, probe.width, probe.height)
         self._video_path = str(path)
-
-        # Get metadata with ffprobe
-        try:
-            result = subprocess.run([
-                toolchain.executable('ffprobe'), '-v', 'error', '-select_streams', 'v:0',
-                '-show_entries', 'stream=r_frame_rate,nb_frames',
-                '-show_entries', 'format=duration',
-                '-of', 'csv=p=0',
-                self._video_path,
-            ], capture_output=True, text=True, timeout=10, creationflags=_NO_WINDOW)
-            if result.returncode != 0:
-                self._lbl_info.setText("Failed to open video")
-                self._lbl_info.setVisible(True)
-                return
-
-            lines = result.stdout.strip().split('\n')
-            # First line: r_frame_rate,nb_frames  (stream)
-            # Second line: duration  (format)
-            if lines:
-                parts = lines[0].split(',')
-                if parts:
-                    fps_parts = parts[0].split('/')
-                    if len(fps_parts) == 2 and fps_parts[1].strip() not in ('0', ''):
-                        self._fps = float(fps_parts[0]) / float(fps_parts[1])
-                    elif fps_parts[0].strip():
-                        self._fps = float(fps_parts[0])
-                if len(parts) >= 2:
-                    try:
-                        self._total_frames = int(parts[1])
-                    except (ValueError, IndexError):
-                        self._total_frames = 0
-
-            # Get duration from format line (more reliable than nb_frames)
-            duration_s = 0.0
-            if len(lines) >= 2:
-                try:
-                    duration_s = float(lines[1].strip())
-                except (ValueError, IndexError):
-                    pass
-
-            if duration_s > 0:
-                self._duration_ms = duration_s * 1000
-            elif self._total_frames > 0 and self._fps > 0:
-                self._duration_ms = (self._total_frames / self._fps) * 1000
-            else:
-                self._lbl_info.setText("Cannot determine video duration")
-                self._lbl_info.setVisible(True)
-                return
-        except (OSError, subprocess.SubprocessError, ValueError) as e:
-            log.debug("uc_video_cut: ffprobe duration probe failed: %s", e)
-            self._lbl_info.setText("FFmpeg not available")
+        if not probe.ok or probe.duration_ms <= 0:
+            self._lbl_info.setText(probe.message or "Cannot determine video duration")
             self._lbl_info.setVisible(True)
             return
+        self._duration_ms = probe.duration_ms
 
-        self._clip.load(Path(self._video_path))
+        self._clip.stop()                  # a new clip: the old preview ends
 
         # Reset handles
         self._start_x = TIMELINE_X
@@ -476,6 +444,7 @@ class UCVideoCut(QWidget):
         log.debug("_seek_and_show: ms=%s", ms)
         if self._previewing:
             self._stop_preview()
+        self._lbl_preview_error.setVisible(False)
         self._lbl_current.setText(_format_time(ms))
         self._clip.still(self._request(ms, ms + 1), (PREVIEW_W, PREVIEW_H))
         if not self._preview_timer.isActive():
@@ -547,6 +516,7 @@ class UCVideoCut(QWidget):
         log.info("_start_preview: %s-%s ms at %d fps", self._start_ms,
                  self._end_ms, self._clip_fps)
         self._previewing = True
+        self._lbl_preview_error.setVisible(False)
         self._clip.play(self._request(self._start_ms, self._end_ms),
                         (PREVIEW_W, PREVIEW_H))
         self._preview_timer.start(int(1000 / self._clip_fps))
@@ -567,7 +537,14 @@ class UCVideoCut(QWidget):
             if self._previewing:
                 self._lbl_current.setText(_format_time(
                     self._start_ms + self._clip.shown * 1000 / self._clip_fps))
-        if not self._previewing and not self._clip.active:
+        if self._clip.error:
+            log.warning("_preview_tick: %s", self._clip.error)
+            self._lbl_preview_error.setText(self._clip.error)
+            self._lbl_preview_error.setVisible(True)
+            self._preview_pixmap = None
+            self._stop_preview()
+            self.update()
+        elif not self._previewing and not self._clip.active:
             self._preview_timer.stop()
 
     # =========================================================================

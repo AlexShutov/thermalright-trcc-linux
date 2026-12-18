@@ -69,7 +69,7 @@ trcc --version
 
 ## No device detected
 
-**Symptom:** `trcc detect` prints "No devices connected." (or `trcc display resume` prints "No compatible TRCC device detected.").
+**Symptom:** `trcc detect` prints "No supported devices found." (or `trcc display resume` prints "No compatible TRCC device detected.").
 
 **Cause (SCSI panels — 0402:3922, 87cd:70db):** The LCD isn't showing up as a SCSI device.
 
@@ -223,14 +223,16 @@ The device was detected but didn't respond to the handshake query — `trcc devi
 2. **Firmware consumed the handshake** — some devices only respond once per USB power cycle. Unplug the USB header, wait 5 seconds, replug, then immediately run `trcc system hid-debug KEY` (your key from `trcc detect`, e.g. `0416:5302`)
 3. **Unknown device** — if the device model isn't in our mapping table, [open an issue](https://github.com/Lexonight1/thermalright-trcc-linux/issues) with the `trcc system hid-debug KEY` output
 
-### No USB backend (pyusb `NoBackendError`)
+### No USB backend (no libusb-1.0)
 
-**Cause:** pyusb (installed with TRCC) cannot find the system libusb library.
+**What you see:** the window opens saying "TRCC could not look for devices: libusb-1.0 is not installed..." (since 9.12.6; `trcc device issues` says the same), and `trcc doctor` reports `usb-backend` as WARN: "no libusb-1.0 -- TRCC cannot find or open any device". Before 9.12.5 every command stopped at startup with pyusb's `NoBackendError` instead.
 
-**Fix:** Install libusb:
+**Cause:** pyusb (installed with TRCC) cannot find the system libusb library, and TRCC lists every device through it, SCSI panels included.
+
+**Fix:** install the library -- `trcc doctor` prints the line for your distro:
 ```bash
-sudo apt install libusb-1.0-0-dev    # Debian/Ubuntu
-sudo dnf install libusb1-devel       # Fedora
+sudo apt install libusb-1.0-0        # Debian/Ubuntu
+sudo dnf install libusb1             # Fedora
 sudo pacman -S libusb                # Arch
 ```
 
@@ -283,11 +285,7 @@ trcc device reset 0402:3922    # your key from `trcc detect`
 
 ### GUI looks wrong / elements overlapping
 
-**Cause:** HiDPI scaling interfering with the fixed-size layout.
-
-```bash
-QT_AUTO_SCREEN_SCALE_FACTOR=0 trcc gui
-```
+**Cause:** HiDPI scaling interfering with the fixed-size layout. Qt 6, which TRCC uses, cannot switch high-DPI scaling off (the old `QT_AUTO_SCREEN_SCALE_FACTOR=0` does nothing). [Open an issue](https://github.com/Lexonight1/thermalright-trcc-linux/issues) with a screenshot and `trcc report`.
 
 ### Colors are wrong (red/blue swapped)
 
@@ -478,6 +476,9 @@ usb-storage quirk:
 ```
 
 See [Install Guide → NixOS](GUIDE_INSTALL.md#nixos) for the full setup.
+
+For the panels to keep working after you log out, also add
+`users.users.<you>.extraGroups = [ "trcc" ];`.
 
 **RGB memory lighting** cannot be switched on from the RGB page on NixOS: add
 `programs.trcc-linux.ramLighting = true;` beside `enable`, rebuild, and restart.

@@ -45,7 +45,7 @@ _THEME_ELEMENTS = [
 @pytest.fixture
 def app(tmp_path: Path) -> App:
     app = App(MockPlatform([_SPEC], tmp_path), renderer=QtRenderer())
-    app.attach(_VID, _PID)
+    app.connections.attach(_VID, _PID)
     assert app.dispatch(ConnectDevice(key=_KEY)).ok
     return app
 
@@ -169,10 +169,10 @@ def test_no_theme_is_ok_and_empty(app: App) -> None:
     assert layout.theme_name == ""
 
 
-def test_unknown_device_is_ok_not_a_failure(app: App) -> None:
+def test_an_unattached_device_is_ok_not_a_failure(app: App) -> None:
     """Overlay layout is a settings concern, not a device-attachment one —
     and ok=False escalates to WARNING on every poll."""
-    layout = app.dispatch(ResolveOverlay(key="dead:beef"))
+    layout = app.dispatch(ResolveOverlay(key="87cd:70db"))
 
     assert layout.ok
     assert layout.elements == []

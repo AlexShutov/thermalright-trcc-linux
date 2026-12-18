@@ -431,7 +431,7 @@ class GuiUI(_QtUI, key="gui"):
             # Surface devices found but not connected, read from the bus: the
             # failures fired before the window subscribed.
             window.notify_device_failures(
-                self.dispatch(DeviceConnectionIssues()).issues,
+                self.dispatch(DeviceConnectionIssues()),
             )
         return self._exec()
 
@@ -488,6 +488,35 @@ class QtGuiUI(_QtUI, key="qtgui"):
             self._splash = None
         if self.on_ready is not None:
             self.on_ready(window)
+        return self._exec()
+
+
+class HudUI(_QtUI, key="hud"):
+    """hudgui -- the gui redesigned as a HUD: a chrome menu bar, the live
+    panel preview, one menu panel at a time dropping down over it."""
+
+    def __init__(self) -> None:
+        log.info("HudUI.__init__")
+
+    @classmethod
+    def launch(cls, *, force_exit: bool = True) -> int:
+        """``trcc hud``'s entry: this host's platform, then the UI bus's
+        launch sequence.  Here, on the composition root that names every
+        face, so the CLI reaches no skin to start one."""
+        log.info("HudUI.launch")
+        from functools import partial
+
+        from ..adapters.system import current_platform
+        from ._base import reap_after
+        platform = current_platform()
+        return reap_after(platform, partial(cls().start, platform), force_exit=force_exit)
+
+    def run(self) -> int:
+        log.info("HudUI.run: building the window")
+        from .hudgui.window import HudWindow
+
+        window = self._window = HudWindow(self)
+        window.show()
         return self._exec()
 
 

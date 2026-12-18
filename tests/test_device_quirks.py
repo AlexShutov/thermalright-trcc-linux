@@ -17,7 +17,7 @@ from trcc.core.models import (
     DeviceQuirks,
     quirks_for,
 )
-from trcc.core.protocol import get_profile
+from trcc.core.protocol import get_profile, pm_to_fbl
 
 from .conftest import FakeBulkTransport
 from .test_hid_lcd_geometry import _make_type2
@@ -186,6 +186,48 @@ def test_a_silent_quirked_panel_falls_through_to_the_standard_handshake(
     )
     assert result.pm_byte == 128 and result.sub_byte == 1
     assert transport.writes, "the fall-through must send the standard init packet"
+
+
+def _type2_reply(pm: int, sub: int) -> bytes:
+    full = bytearray(512)
+    full[0:4] = b"\xda\xdb\xdc\xdd"
+    full[4], full[5], full[12] = sub, pm, 0x01
+    return bytes(full)
+
+
+@pytest.mark.parametrize(("quirked", "pm", "sub", "resolution", "angle"), [
+    (True, 128, 1, (1280, 480), 0),     # #346: the 1280x480 Trofeo Vision on 4.07
+    (False, 128, 1, (1280, 480), 0),    # the same panel, no firmware quirk
+    (True, 128, 2, (1280, 480), 90),    # #290's SUB=2 arm, confirmed on glass
+    (True, 58, 0, (320, 240), None),    # the 320x240 panel on 4.07: the table
+])
+def test_firmware_407_keeps_the_vendor_encode_angle(
+    monkeypatch, quirked: bool, pm: int, sub: int,
+    resolution: tuple[int, int], angle: int | None,
+) -> None:
+    """The firmware-4.07 quirks change how the panel is reached, never the
+    angle its frame is encoded at -- that is the vendor table's, per SUB.
+
+    9.12.3 turned this fingerprint's JPEG 90 for #343 (a blank panel), and so
+    turned it for every 1280x480 Trofeo Vision on 4.07: #346 is that panel
+    drawing correctly on 9.12.2 and rotated and stretched on 9.12.3.  No byte
+    we read tells #343's panel apart from the rest, so the turn was reverted.  MUTATION CHECK: give the
+    quirked SUB=1 profile ``encode_base=90`` -> the first case fails."""
+    monkeypatch.setattr("trcc.adapters.device.hid_lcd.time.sleep", lambda *_: None)
+    transport = FakeBulkTransport()
+    reply = _type2_reply(pm, sub)
+    transport.read_script = [b"", reply] if quirked else [reply]
+    dev = _make_type2(transport)
+    if quirked:
+        dev.set_quirks(quirks_for(*_WF_SE))
+    table = get_profile(pm_to_fbl(pm, sub), pm, sub).encode_base
+
+    result = dev.connect()
+
+    assert result.resolution == resolution
+    assert dev.profile is not None
+    assert dev.profile.encode_base == (table if angle is None else angle)
+    assert dev.profile.encode_base == table
 
 
 def _trofeo_reply() -> bytes:
@@ -392,7 +434,7 @@ def _quirk_app(tmp_path, scanned: bool):
     )
     app = App(platform=platform)
     if scanned:                     # what DiscoverDevices would have cached
-        app.remember_scan([DeviceInfo(vid=0x0416, pid=0x5302, bcd_device=0x0407)])
+        app.connections.remember_scan([DeviceInfo(vid=0x0416, pid=0x5302, bcd_device=0x0407)])
     return app
 
 
@@ -411,11 +453,11 @@ def test_quirks_resolve_on_a_direct_connect_with_no_prior_discovery(
     longer listening — "153600 bytes sent", blank screen (#267).
 
     MUTATION CHECK: drop the enumerate-when-missing branch in
-    ``App._quirks_for`` and this fails — every quirk flag comes back False.
+    ``Connections._quirks_for`` and this fails — every quirk flag comes back False.
     """
     app = _quirk_app(tmp_path, scanned=False)
 
-    quirks = app._quirks_for(0x0416, 0x5302)
+    quirks = app.connections._quirks_for(0x0416, 0x5302)
 
     assert quirks.skip_init, "the SE's init packet reboots it — must be skipped"
     assert quirks.hid_reports and quirks.short_handshake
@@ -438,7 +480,7 @@ def test_a_prior_discovery_is_still_honoured_and_costs_no_rescan(
 
     app.platform.scan_devices = counting_scan
 
-    quirks = app._quirks_for(0x0416, 0x5302)
+    quirks = app.connections._quirks_for(0x0416, 0x5302)
 
     assert quirks.skip_init
     assert scans == 0, "a cached fingerprint must not trigger an enumeration"
@@ -449,7 +491,7 @@ def test_an_unknown_fingerprint_still_yields_no_quirks(tmp_path) -> None:
     the empty default is still the answer for an unlisted fingerprint."""
     app = _quirk_app(tmp_path, scanned=False)
 
-    quirks = app._quirks_for(0x0402, 0x3922)     # a SCSI panel, no quirks
+    quirks = app.connections._quirks_for(0x0402, 0x3922)     # a SCSI panel, no quirks
 
     assert not quirks.skip_init and not quirks.hid_reports
 
@@ -522,7 +564,7 @@ def test_the_quirk_transport_is_tried_only_after_the_ordinary_one_fails(
 def test_the_quirk_transport_is_opened_by_the_platform(tmp_path, monkeypatch) -> None:
     """The override transport comes from the Platform, so a stand-in scripts it.
 
-    MUTATION CHECK: build ``HidApiTransport`` in ``App.attach`` again -> the
+    MUTATION CHECK: build ``HidApiTransport`` in ``Connections.attach`` again -> the
     sentinel below raises.
     """
     import trcc.adapters.device.transport as transport_mod
@@ -541,7 +583,7 @@ def test_the_quirk_transport_is_opened_by_the_platform(tmp_path, monkeypatch) ->
 
     monkeypatch.setattr(app.platform, "open_transport", spy)
 
-    app.attach(0x0416, 0x5302, quirk_transport=True)
+    app.connections.attach(0x0416, 0x5302, quirk_transport=True)
 
     assert asked and asked[-1].get("hid_reports") is True
 

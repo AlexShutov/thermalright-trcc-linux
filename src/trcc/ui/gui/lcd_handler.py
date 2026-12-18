@@ -25,7 +25,6 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QPixmap
 
 from trcc.core.commands import (
-    ApplyMask,
     BuildPreview,
     CurrentFrame,
     DeviceState,
@@ -38,18 +37,12 @@ from trcc.core.commands import (
     LoadCloudTheme,
     LoadTheme,
     PreviewSize,
-    ResolveOverlay,
     ResolveThemeDirectories,
     SaveTheme,
-    SetBackgroundMode,
     SetBrightness,
     SetFitMode,
-    SetMaskPosition,
-    SetMediaPlayer,
     SetOrientation,
-    StopVideo,
     ToggleVideo,
-    UploadCustomMask,
     VideoStatus,
 )
 
@@ -63,7 +56,7 @@ from ...core.events import (
 )
 from ...core.logs import per_frame
 from ..presentation.lcd_presentation_model import LcdPresentationModel
-from ..presentation.overlay_serialization import entries_to_configs
+from ..presentation.theme_settings import ThemeSettings
 from .base_handler import BaseHandler
 
 if TYPE_CHECKING:
@@ -117,6 +110,8 @@ class LCDHandler(BaseHandler):
                 "LCDHandler requires an App handle — composition root must pass one"
             )
         self._app: CommandBus = app
+        #: What the Settings panel sends -- shared by every GUI.
+        self._settings = ThemeSettings(app)
         # ``lcd_idx`` carries the device key in the next/ port (legacy
         # passed an int index into Trcc._lcd_devices).
         self._device_key: str = str(lcd_idx) if lcd_idx else key
@@ -342,7 +337,7 @@ class LCDHandler(BaseHandler):
         log.info("_on_data_ready")
         self.log.info("_on_data_ready: refreshing dirs and theme lists")
         self._update_theme_directories(force=True)
-        # The session primed this panel as the data landed (``App._prime``
+        # The session primed this panel as the data landed (``PanelPrime.prime``
         # runs before any UI hears DataInstalled), so there is now a theme to
         # show.  Only the active handler may write the shared preview.
         self.log.info("_on_data_ready: done, active=%s", self._pm.ui_active)
@@ -408,12 +403,7 @@ class LCDHandler(BaseHandler):
         self._restore_brightness(ds)
         self._restore_rotation(ds)
         self._restore_split_mode(ds)
-        self._show_overlay_layout()
-        settings = self._w['theme_setting']
-        settings.set_mask_visible(ds.mask_visible)
-        settings.show_sources(ds.display_source, ds.background_mode != "transparent")
-        # None is the default place, which the render draws at (0, 0).
-        settings.set_mask_position(*(ds.mask_position or (0, 0)))
+        self.show_theme_settings()
         self._w['theme_local'].show_game_mode(ds.game_enabled, ds.game_threshold)
 
     def _restore_brightness(self, ds: LcdSnapshotResult) -> None:
@@ -472,7 +462,7 @@ class LCDHandler(BaseHandler):
 
         The cached current frame (``rebuild_preview``) plus the overlay editor
         showing what the App holds for the panel.  Loading the saved theme is the
-        session's job (``App._prime``, on connect and when data lands), for
+        session's job (``PanelPrime.prime``, on connect and when data lands), for
         every UI: it used to be done here on first connect, and before that by
         a gui-only first-install auto-load, while qtgui and the API each had
         their own copy.  Re-loading here also ran LoadTheme → StopVideo, which
@@ -493,7 +483,7 @@ class LCDHandler(BaseHandler):
         self._pm.state.current_theme_path = Path(current)
         # The toggle shows the DEVICE's persisted state, not "does this theme
         # carry elements" — a sidebar switch must report what is on screen.
-        self._show_overlay_layout()
+        self.show_theme_settings()
         self.rebuild_preview()
 
     # ── Theme (C# Theme_Click_Event) ───────────────────────────────
@@ -563,7 +553,7 @@ class LCDHandler(BaseHandler):
 
         ``LoadCloudTheme`` is the command that owns the flow:
           1. materialise the MP4 (idempotent — skip if already cached)
-          2. set ``DeviceSettings.background_path`` so the override
+          2. record the video as the panel's background choice so it
              survives an app restart
           3. dispatch ``PlayVideo`` to load MediaService playback —
              DisplayService renders the video on every tick
@@ -597,28 +587,18 @@ class LCDHandler(BaseHandler):
         if not mask_info.path:
             self._w['preview'].set_status(f"Mask: {mask_info.name}")
             return
-        mask_dir = Path(mask_info.path)
-        is_custom = getattr(mask_info, 'is_custom', False)
-        if is_custom:
-            r = self._app.dispatch(UploadCustomMask(
-                key=self._device_key, source=mask_dir,
-            ))
-        else:
-            r = self._app.dispatch(ApplyMask(
-                key=self._device_key, path=mask_dir,
-            ))
+        r = self._settings.apply_mask(self._device_key, Path(mask_info.path),
+                                      custom=getattr(mask_info, 'is_custom', False))
         if r.ok:
             self._w['preview'].set_status(r.message)
-            self._adopt_loaded_overlay()
+            self.show_theme_settings()
         else:
             self._w['preview'].set_status(f"Mask failed: {r.message}")
 
     def update_mask_position(self, x: int, y: int) -> None:
         """Update mask overlay position and re-render."""
         log.debug("update_mask_position: x=%s y=%s", x, y)
-        self._app.dispatch(SetMaskPosition(
-            key=self._device_key, x=x, y=y,
-        ))
+        self._settings.set_mask_position(self._device_key, x, y)
 
     def save_theme(self, name: str, *, overwrite: bool = False) -> ThemeResult:
         self.log.info("save_theme: name=%s overwrite=%s", name, overwrite)
@@ -650,28 +630,25 @@ class LCDHandler(BaseHandler):
 
     # ── DC File Loading ────────────────────────────────────────────
 
-    def _show_overlay_layout(self) -> None:
-        """Put the overlay the App holds for this panel on the editor — READ only.
+    def show_theme_settings(self) -> None:
+        """Put what the App holds for this panel on the Settings panel -- READ
+        only: the one ``SettingsView`` every GUI draws (overlay and its
+        elements, mask, display source, cast, recent colours, unit).
 
-        The grid and its switch, from ``ResolveOverlay``: the device's working
-        layer, which every UI edits, each element with its id.  The grid used
-        to be filled from the theme's FILES, so it never showed another UI's
-        edit and sent its stale copy back over it on the next change; it also
-        preferred ``trcc.json`` where the App reads ``config1.dc``.
-
-        Dispatches no Command, so a reconnect cannot decide the switch (#276):
-        ``DeviceSettings.overlay_enabled`` is the single authority.
+        Dispatches no Command, so a reconnect cannot decide the overlay switch
+        (#276): ``DeviceSettings.overlay_enabled`` is the single authority.
+        The grid used to be filled from the theme's FILES, so it never showed
+        another UI's edit and sent its stale copy back over it on the next
+        change.
         """
-        layout = self._app.dispatch(ResolveOverlay(key=self._device_key))
-        self.log.info(
-            "_show_overlay_layout: %s → %d element(s) from the %s layer, "
-            "enabled=%s", self._device_key, len(layout.elements),
-            layout.source, layout.enabled,
-        )
-        settings = self._w['theme_setting']
-        settings.set_overlay_enabled(layout.enabled)
-        settings.load_configs(entries_to_configs(layout.elements))
-        self._pm.state.overlay_enabled = layout.enabled
+        view = self._settings.read(self._device_key)
+        if view is None:
+            self.log.debug("show_theme_settings: %s -- nothing to show", self._device_key)
+            return
+        self.log.info("show_theme_settings: %s overlay=%s, %d element(s)",
+                      self._device_key, view.overlay_on, len(view.elements))
+        self._w['theme_setting'].show(view)
+        self._pm.state.overlay_enabled = view.overlay_on
 
     def _adopt_loaded_overlay(self) -> None:
         """After a USER load (theme click, mask apply) the switch follows it.
@@ -682,15 +659,11 @@ class LCDHandler(BaseHandler):
         reconnect goes through ``_show_overlay_layout`` alone, which honours
         the persisted switch instead (#276).
         """
-        enabled = bool(self._app.dispatch(
-            ResolveOverlay(key=self._device_key)).elements)
+        enabled = self._settings.follow_loaded_layout(self._device_key)
         self.log.info("_adopt_loaded_overlay: %s → overlay %s",
                       self._device_key,
                       "enabled" if enabled else "disabled (no layout)")
-        self._app.dispatch(EnableOverlay(
-            key=self._device_key, enabled=enabled,
-        ))
-        self._show_overlay_layout()
+        self.show_theme_settings()
 
     # ── Video lifecycle (bus_bridge observers) ─────────────────────
 
@@ -767,14 +740,6 @@ class LCDHandler(BaseHandler):
         if self._pm.ui_active:
             self._w['preview'].set_playing(playing)
 
-    def stop_video(self) -> None:
-        self.log.info("stop_video: device=%s", self._device_key)
-        # StopVideo publishes VideoStopped → the bus_bridge observer
-        # routes back to ``on_video_stopped`` which stops the timer.
-        self._app.dispatch(StopVideo(key=self._device_key))
-        self._w['preview'].set_playing(False)
-        self._w['preview'].show_video_controls(False)
-
     def seek(self, frame: int) -> None:
         """Jump playback to *frame* -- the slider counts frames, so no maths."""
         from ...core.commands import SeekVideo
@@ -832,16 +797,9 @@ class LCDHandler(BaseHandler):
         the opposite, so an edit that leaves nothing must not — that would
         answer a "remove everything" by turning the overlay on.
         """
-        command = edit(key=self._device_key)
-        self.log.info("on_overlay_edit: %s", command)
-        if not self._app.dispatch(command).ok:
-            return      # App.dispatch has logged the refusal at WARNING
-        if not self._pm.state.overlay_enabled and self._app.dispatch(
-                ResolveOverlay(key=self._device_key)).elements:
-            self._app.dispatch(EnableOverlay(
-                key=self._device_key, enabled=True,
-            ))
-            self._pm.state.overlay_enabled = True
+        self.log.info("on_overlay_edit: %s", self._device_key)
+        self._pm.state.overlay_enabled = self._settings.edit_element(
+            self._device_key, edit, self._pm.state.overlay_enabled).overlay_on
 
     def handle_frame(self, image: Any) -> None:
         """Receive the rendered frame from ``FrameSent`` — show it directly.
@@ -991,7 +949,7 @@ class LCDHandler(BaseHandler):
         """Catch this View up with the theme the CORE just re-rooted.
 
         ``SetOrientation`` publishes ``OrientationChanged``, which
-        ``App._on_orientation_changed`` handles by reloading the active theme
+        ``OrientationReload.on_orientation_changed`` handles by reloading the active theme
         — plus the cloud background and the mask — from the new orientation's
         catalog, each through the device's own artwork library.  Publication is
         synchronous, so it has already run by the time ``set_rotation``
@@ -1029,31 +987,9 @@ class LCDHandler(BaseHandler):
         )
         self._pm.state.current_theme_path = current
         if current is not None:
-            self._show_overlay_layout()
+            self.show_theme_settings()
 
     # ── Background / Screencast Toggles ────────────────────────────
-
-    def on_background_toggle(self, enabled: bool) -> None:
-        """The background switch, as the C#'s: on draws one, off draws none.
-
-        On also closes the media player (the C#'s ``ClosePlayer``); the window
-        ends a cast before calling this.  A theme's or a user's background
-        VIDEO is the background and keeps playing -- this used to ``StopVideo``
-        it.  The switch itself shows what the App then holds (``follow_app``).
-        """
-        ds = self._lcd_settings()
-        self.log.info("on_background_toggle: enabled=%s device=%s source=%s mode=%s",
-                      enabled, self._device_key, ds.display_source,
-                      ds.background_mode)
-        if not enabled:
-            self._app.dispatch(SetBackgroundMode(key=self._device_key,
-                                                 mode="transparent"))
-            return
-        if ds.display_source == "media":
-            self._app.dispatch(SetMediaPlayer(key=self._device_key, uri=""))
-        if ds.background_mode == "transparent":
-            self._app.dispatch(SetBackgroundMode(key=self._device_key,
-                                                 mode="theme"))
 
     # ── Slideshow / Carousel ───────────────────────────────────────
 

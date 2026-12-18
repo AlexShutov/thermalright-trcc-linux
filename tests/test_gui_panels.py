@@ -17,11 +17,13 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from trcc.adapters.media.ffmpeg import FfmpegTool
 from trcc.app import App
 from trcc.core.commands import Command
 from trcc.core.led_models import LED_STYLES
 from trcc.core.models import HandshakeResult
 from trcc.core.ports import Device, ScsiTransport
+from trcc.ui.gui.settings_look import gui_skin
 
 from .conftest import FakeAutostart, FakeMic, FakePlatform
 
@@ -695,7 +697,7 @@ def test_base_panel_requires_setup_ui() -> None:
 
 def test_assets_resolve_missing_returns_placeholder(qapp: object) -> None:
     """Missing asset names produce a 1×1 transparent placeholder."""
-    from trcc.ui.qtgui.assets import Assets
+    from trcc.ui.qt_assets import Assets
 
     pix = Assets.pixmap("definitely-not-an-asset-xyz")
     assert not pix.isNull()
@@ -843,8 +845,8 @@ def test_overlay_grid_loads_metric_from_the_app_with_its_ids(
     """
     from trcc.core.commands import AddOverlayElement, ResolveOverlay
     from trcc.core.models import OverlayMode
-    from trcc.ui.gui.overlay_grid import OverlayGridPanel
     from trcc.ui.presentation.overlay_serialization import entries_to_configs
+    from trcc.ui.settings_panel.overlay_grid import OverlayGridPanel
 
     key = "0402:3922"
     assert gui_app.dispatch(AddOverlayElement(
@@ -853,7 +855,7 @@ def test_overlay_grid_loads_metric_from_the_app_with_its_ids(
     assert gui_app.dispatch(AddOverlayElement(
         key=key, element_id="t1", type="text", text="HI")).ok
 
-    grid = OverlayGridPanel()
+    grid = OverlayGridPanel(skin=gui_skin())
     grid.load_configs(entries_to_configs(
         gui_app.dispatch(ResolveOverlay(key=key)).elements))
 
@@ -878,9 +880,9 @@ def test_color_change_sends_one_update_naming_the_element(
     del gui_app, qapp
     from trcc.core.commands import UpdateOverlayElement
     from trcc.core.models import OverlayElementConfig, OverlayMode
-    from trcc.ui.gui.uc_theme_setting import UCThemeSetting
+    from trcc.ui.settings_panel.uc_theme_setting import UCThemeSetting
 
-    panel = UCThemeSetting()
+    panel = UCThemeSetting(skin=gui_skin())
     captured: list[tuple[int, object]] = []
     panel.delegate.connect(lambda cmd, info, data: captured.append((cmd, info)))
 
@@ -1149,10 +1151,11 @@ def test_preview_surface_unknown_key_shows_placeholder(gui_app: App) -> None:
     a silent black rectangle is the one outcome that tells the user nothing.
     """
     from trcc.ui.device_selection import DeviceSelection
-    from trcc.ui.qtgui.preview_surface import PreviewSurface
+    from trcc.ui.qt_assets import Assets
+    from trcc.ui.qt_preview import PreviewSurface
 
     selection = DeviceSelection()
-    surface = PreviewSurface(gui_app, _bus(gui_app), selection)
+    surface = PreviewSurface(gui_app, _bus(gui_app), selection, Assets.pixmap)
     selection.set_key("dead:beef")
     surface.refresh()
     text = surface._label.text()
@@ -1193,8 +1196,10 @@ def test_load_image_command_via_tmpfile(
     from trcc.core.commands import LoadImage
 
     image = tmp_path / "test_image.png"
-    # Minimal PNG header — file existence + extension are what we check
-    image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+    # A picture that decodes: LoadImage refuses one that does not before
+    # staging it, or it became the current theme (2026-11-13).
+    renderer = gui_app.renderer
+    image.write_bytes(renderer.encode_png(renderer.create_surface(8, 8)))
     result = gui_app.dispatch(LoadImage(key="0402:3922", path=image))
     # The Command stages the file as a theme and dispatches LoadTheme.
     # LoadTheme returns ok=True even when no device is connected
@@ -1249,6 +1254,19 @@ def test_status_panel_records_events(gui_app: App) -> None:
     # Smoke: panel constructed + connected signals without raising
     del DeviceConnected
     del bus
+
+
+def test_status_panel_opens_with_a_failed_scan(gui_app: App) -> None:
+    """A scan that failed before the panel opened (no libusb) is the first
+    line of its log -- the App kept it.  MUTATION CHECK: drop the scan_error
+    branch in StatusPanel and the log opens empty."""
+    from trcc.ui.qtgui.panels.status_panel import StatusPanel
+
+    gui_app.connections.issues.note_scan("libusb-1.0 is not installed")
+    panel = StatusPanel(gui_app, _bus(gui_app))
+    lines = [panel._event_list.item(i).text() for i in range(panel._event_list.count())]
+    assert [line.split("  ", 1)[1] for line in lines if "[scan]" in line] == [  # after "HH:MM:SS  "
+        "ERROR    [scan] TRCC could not look for devices: libusb-1.0 is not installed"]
 
 
 # =========================================================================
@@ -1332,7 +1350,7 @@ def _spy_on_dispatch(app: App) -> list[str]:
 
 
 def test_the_window_restores_nothing_itself(make_window, gui_app: App) -> None:
-    """Loading the saved display is the SESSION's (``App._prime``), for every
+    """Loading the saved display is the SESSION's (``PanelPrime.prime``), for every
     UI.  qtgui restored its coldplug fleet in ``__init__`` and each hotplug in
     ``_on_connected`` — a second loader, which on the hotplug thread raced the
     session's for the same panel."""
@@ -1340,7 +1358,7 @@ def test_the_window_restores_nothing_itself(make_window, gui_app: App) -> None:
     from trcc.core.models import Wire
 
     lcd = _StubDevice(Wire.SCSI)
-    gui_app.devices[lcd.key] = lcd
+    gui_app.connections.devices[lcd.key] = lcd
     seen = _spy_on_dispatch(gui_app)
 
     window = make_window(gui_app)
@@ -1370,7 +1388,7 @@ def _with_a_theme(app: App) -> None:
     from trcc.core.models import Theme, Wire
 
     lcd = _StubDevice(Wire.SCSI)
-    app.devices[lcd.key] = lcd
+    app.connections.devices[lcd.key] = lcd
     app.active_themes[lcd.key] = Theme(
         path=Path("/nonexistent/primed"), name="primed", resolution=(320, 320),
         config={"elements": []},
@@ -1582,11 +1600,9 @@ def test_splash_make_returns_widget_with_fallback(qapp: object) -> None:
 
 def test_video_exporter_rejects_missing_source(tmp_path) -> None:
     """VideoExporter raises VideoExportError when the source doesn't exist."""
-    from trcc.services.video_export import (
-        VideoExporter,
-        VideoExportError,
-        VideoExportRequest,
-    )
+    from trcc.core.errors import VideoExportError
+    from trcc.core.models import VideoExportRequest
+    from trcc.services.video_export import VideoExporter
 
     missing = tmp_path / "nope.mp4"
     request = VideoExportRequest(
@@ -1594,16 +1610,14 @@ def test_video_exporter_rejects_missing_source(tmp_path) -> None:
         target_w=480, target_h=480, rotation=0,
     )
     with pytest.raises(VideoExportError, match="not found"):
-        VideoExporter().export_zt(request)
+        VideoExporter(video_tool=FfmpegTool()).export_zt(request)
 
 
 def test_video_exporter_rejects_bad_range(tmp_path) -> None:
     """VideoExporter rejects end_ms <= start_ms."""
-    from trcc.services.video_export import (
-        VideoExporter,
-        VideoExportError,
-        VideoExportRequest,
-    )
+    from trcc.core.errors import VideoExportError
+    from trcc.core.models import VideoExportRequest
+    from trcc.services.video_export import VideoExporter
 
     real = tmp_path / "fake.mp4"
     real.write_bytes(b"\x00" * 16)
@@ -1612,16 +1626,14 @@ def test_video_exporter_rejects_bad_range(tmp_path) -> None:
         target_w=480, target_h=480, rotation=0,
     )
     with pytest.raises(VideoExportError, match="Invalid clip range"):
-        VideoExporter().export_zt(request)
+        VideoExporter(video_tool=FfmpegTool()).export_zt(request)
 
 
 def test_video_exporter_rejects_bad_rotation(tmp_path) -> None:
     """Rotation must be one of 0/90/180/270."""
-    from trcc.services.video_export import (
-        VideoExporter,
-        VideoExportError,
-        VideoExportRequest,
-    )
+    from trcc.core.errors import VideoExportError
+    from trcc.core.models import VideoExportRequest
+    from trcc.services.video_export import VideoExporter
 
     real = tmp_path / "fake.mp4"
     real.write_bytes(b"\x00" * 16)
@@ -1630,7 +1642,7 @@ def test_video_exporter_rejects_bad_rotation(tmp_path) -> None:
         target_w=480, target_h=480, rotation=45,
     )
     with pytest.raises(VideoExportError, match="Rotation must"):
-        VideoExporter().export_zt(request)
+        VideoExporter(video_tool=FfmpegTool()).export_zt(request)
 
 
 def test_load_video_command_rejects_missing_file(gui_app: App) -> None:
@@ -1659,12 +1671,17 @@ def test_load_video_command_rejects_bad_extension(
 
 def test_load_video_command_zt_passthrough(gui_app: App, tmp_path) -> None:
     """A .zt input is copied straight into a staged theme dir (no ffmpeg)."""
+    import struct
+
     from trcc.core.commands import LoadVideo
 
-    # Minimal .zt header — 0xDC magic + a 1-frame placeholder.  LoadVideo
-    # only cares about the extension + file existence at staging time.
+    # A one-frame .zt that parses: 0xDC magic, frame count, its timestamp,
+    # its JPEG's length, the JPEG.  LoadVideo refuses one ZtDecoder cannot
+    # read before staging it, or it became the current theme (2026-11-13).
+    renderer = gui_app.renderer
+    jpeg = renderer.encode_jpeg(renderer.create_surface(8, 8))
     src = tmp_path / "anim.zt"
-    src.write_bytes(b"\xDC" + b"\x01\x00\x00\x00" + b"\x00" * 8)
+    src.write_bytes(b"\xDC" + struct.pack("<iii", 1, 0, len(jpeg)) + jpeg)
 
     result = gui_app.dispatch(LoadVideo(
         key="0402:3922", path=src,
@@ -1854,7 +1871,7 @@ def test_device_picker_selected_item_yields_key_not_label(
     # touched at the time, and silently wrong the moment anything else looked.
     lcd = _StubDevice(Wire.BULK)          # the registry's first bulk LCD
     assert lcd.key == "87ad:70db"
-    gui_app.devices["87ad:70db"] = lcd
+    gui_app.connections.devices["87ad:70db"] = lcd
     picker = DevicePickerWidget(gui_app, _bus(gui_app))
     picker._populate_from_app()
     picker._combo.setCurrentIndex(0)   # SELECT the dropdown item — the bug path
@@ -2013,8 +2030,7 @@ def test_screencast_build_frame_returns_bytes(gui_app: App) -> None:
 
 
 @pytest.fixture
-def cast_app(fake_platform: FakePlatform, qapp: object,
-             monkeypatch: pytest.MonkeyPatch) -> App:
+def cast_app(fake_platform: FakePlatform, qapp: object) -> App:
     """``gui_app`` with a SYNCHRONOUS send scheduler.
 
     Not a style preference.  ``ConnectDevice`` registers the device with the
@@ -2031,10 +2047,9 @@ def cast_app(fake_platform: FakePlatform, qapp: object,
     from trcc.adapters.render.qt import QtRenderer
 
     app = App(platform=fake_platform, renderer=QtRenderer(),
-              send_scheduler=SyncSendScheduler())
+              send_scheduler=SyncSendScheduler(), audio=FakeMic())
     # And NEVER a real microphone: ``StartScreencast(audio=True)`` would open
     # an ``sd.InputStream`` that outlives the test.  See ``FakeMic``.
-    monkeypatch.setattr(app, "audio", FakeMic())
     return app
 
 
@@ -2556,18 +2571,18 @@ def test_screencast_aspect_lock_matches_the_panel(panel: tuple[int, int],
     ``width = height / ratio``.  Asserted against the panel geometry itself,
     never a table — a table is what drifted.
     """
-    from trcc.ui.gui.display_mode_panels import ScreenCastPanel
+    from trcc.ui.settings_panel.display_mode_panels import ScreenCastPanel
 
     width, height = panel
     ratio = height / width
 
-    typed_w = ScreenCastPanel()
+    typed_w = ScreenCastPanel(skin=gui_skin())
     qtbot.addWidget(typed_w)
     typed_w.set_resolution(width, height)
     typed_w.entry_w.setText("200")
     assert typed_w.entry_h.text() == str(round(200 * ratio))
 
-    typed_h = ScreenCastPanel()
+    typed_h = ScreenCastPanel(skin=gui_skin())
     qtbot.addWidget(typed_h)
     typed_h.set_resolution(width, height)
     typed_h.entry_h.setText("200")
@@ -2584,11 +2599,11 @@ def test_screencast_plus_button_keeps_the_region_on_aspect(
     Drives the button's own handler rather than setting text, because that is
     the path a click takes and it is where the emitted params come from.
     """
-    from trcc.ui.gui.display_mode_panels import ScreenCastPanel
+    from trcc.ui.settings_panel.display_mode_panels import ScreenCastPanel
 
     width, height = panel
     emitted: list[tuple[int, int, int, int]] = []
-    scp = ScreenCastPanel()
+    scp = ScreenCastPanel(skin=gui_skin())
     qtbot.addWidget(scp)
     scp.set_resolution(width, height)
     scp.region_edited.connect(
@@ -2612,9 +2627,9 @@ def test_screencast_does_not_lock_before_a_device_is_known(qtbot) -> None:
     ``lock_region_to_panel``'s (``None`` = nobody has told us yet), shared
     with qtgui; this panel used to keep its own ratio method for it.
     """
-    from trcc.ui.gui.display_mode_panels import ScreenCastPanel
+    from trcc.ui.settings_panel.display_mode_panels import ScreenCastPanel
 
-    scp = ScreenCastPanel()
+    scp = ScreenCastPanel(skin=gui_skin())
     qtbot.addWidget(scp)
     scp.entry_w.setText("200")
     assert scp.entry_h.text() == "0"      # untouched, not invented
@@ -2629,10 +2644,10 @@ def test_screencast_does_not_lock_before_a_device_is_known(qtbot) -> None:
 def test_screencast_region_is_sent_when_finished_not_per_keystroke(qtbot) -> None:
     """Typing "320" is not three regions; Enter or focus leaving sends one,
     and a focus change with nothing edited sends none."""
-    from trcc.ui.gui.display_mode_panels import ScreenCastPanel
+    from trcc.ui.settings_panel.display_mode_panels import ScreenCastPanel
 
     emitted: list[tuple[int, int, int, int]] = []
-    scp = ScreenCastPanel()
+    scp = ScreenCastPanel(skin=gui_skin())
     qtbot.addWidget(scp)
     scp.set_values(x=0, y=0, w=320, h=240)
     scp.region_edited.connect(lambda *r: emitted.append(r))
@@ -2647,10 +2662,10 @@ def test_screencast_region_is_sent_when_finished_not_per_keystroke(qtbot) -> Non
 
 
 def test_showing_a_region_is_not_an_edit(qtbot) -> None:
-    from trcc.ui.gui.display_mode_panels import ScreenCastPanel
+    from trcc.ui.settings_panel.display_mode_panels import ScreenCastPanel
 
     emitted: list[tuple[int, ...]] = []
-    scp = ScreenCastPanel()
+    scp = ScreenCastPanel(skin=gui_skin())
     qtbot.addWidget(scp)
     scp.region_edited.connect(lambda *r: emitted.append(r))
 
@@ -2662,10 +2677,10 @@ def test_showing_a_region_is_not_an_edit(qtbot) -> None:
 
 def test_the_border_button_toggles_hide_and_showing_it_sends_nothing(qtbot) -> None:
     """The C#'s myYcbk starts True (hidden); a click flips it."""
-    from trcc.ui.gui.display_mode_panels import ScreenCastPanel
+    from trcc.ui.settings_panel.display_mode_panels import ScreenCastPanel
 
     toggled: list[bool] = []
-    scp = ScreenCastPanel()
+    scp = ScreenCastPanel(skin=gui_skin())
     qtbot.addWidget(scp)
     scp.border_toggled.connect(toggled.append)
 
@@ -3051,7 +3066,7 @@ def test_setting_a_background_dispatches_SetBackground_not_LoadImage(
 
     The distinction is the whole point and it is easy to get wrong:
 
-    * ``SetBackground`` writes ``DeviceSettings.background_path``, which the
+    * ``SetBackground`` records the panel's background choice, which the
       renderer consults BEFORE the theme's own background — the theme and its
       overlays survive, only the picture changes.
     * ``LoadImage`` REPLACES the theme, materialising a one-file theme under
@@ -3661,7 +3676,7 @@ def test_greyscale_desaturates_and_keeps_alpha(qtbot) -> None:
     """
     from PySide6.QtGui import QColor, QPixmap
 
-    from trcc.ui.qtgui.assets import _greyscale
+    from trcc.ui.qt_assets import _greyscale
 
     for rgba in ((255, 0, 0, 255), (0, 255, 0, 128), (100, 150, 200, 64)):
         src = QPixmap(4, 4)
@@ -3797,7 +3812,7 @@ def _fleet_app(tmp_path: Path, specs: list[dict]):
     from .mock_platform import MockPlatform
     app = App(MockPlatform(specs, tmp_path), renderer=QtRenderer())
     for info in app.platform.scan_devices():
-        app.attach(info.vid, info.pid)
+        app.connections.attach(info.vid, info.pid)
     return app
 
 
@@ -3807,7 +3822,7 @@ def _two_device_app(tmp_path: Path):
     from .mock_platform import MockPlatform
     app = App(MockPlatform(_TWO_LCDS, tmp_path), renderer=QtRenderer())
     for info in app.platform.scan_devices():
-        app.attach(info.vid, info.pid)
+        app.connections.attach(info.vid, info.pid)
     return app
 
 
@@ -4076,7 +4091,7 @@ def test_the_preview_is_not_rendered_twice(make_window,
     explicitly rules out.
     """
     del qapp
-    from trcc.ui.qtgui.preview_surface import PreviewSurface
+    from trcc.ui.qt_preview import PreviewSurface
 
     app = _two_device_app(tmp_path)
     try:
@@ -4133,11 +4148,12 @@ def test_the_preview_wears_the_panel_s_bezel(qapp: object, tmp_path: Path) -> No
     del qapp
     from trcc.ui.device_selection import DeviceSelection
     from trcc.ui.presentation.lcd_panel import lcd_panel_for
-    from trcc.ui.qtgui.preview_surface import FRAME_EDGE, PreviewSurface
+    from trcc.ui.qt_assets import Assets
+    from trcc.ui.qt_preview import FRAME_EDGE, PreviewSurface
 
     app = _two_device_app(tmp_path)
     try:
-        surface = PreviewSurface(app, _bus(app), DeviceSelection())
+        surface = PreviewSurface(app, _bus(app), DeviceSelection(), Assets.pixmap)
         assert surface._frame.size().toTuple() == (FRAME_EDGE, FRAME_EDGE)
 
         for resolution in ((320, 320), (360, 360), (854, 480)):
@@ -4531,10 +4547,11 @@ def test_qtgui_shows_the_sent_frame_without_rendering_another(gui_app: App) -> N
     from trcc.adapters.render.qt import QtRenderer
     from trcc.core.events import FrameSent
     from trcc.ui.device_selection import DeviceSelection
-    from trcc.ui.qtgui.preview_surface import PreviewSurface
+    from trcc.ui.qt_assets import Assets
+    from trcc.ui.qt_preview import PreviewSurface
 
     selection = DeviceSelection()
-    surface = PreviewSurface(gui_app, _bus(gui_app), selection)
+    surface = PreviewSurface(gui_app, _bus(gui_app), selection, Assets.pixmap)
     selection.set_key("0402:3922")
     surface._label.setFixedSize(320, 320)
     frame = QImage(320, 320, QImage.Format.Format_RGB888)
@@ -4628,10 +4645,10 @@ def test_a_grid_cell_shows_a_board_sensor_by_its_id(qtbot) -> None:
     names its group the way the picker does -- (0, 0) would otherwise show as
     the CPU, the C#'s main count 0."""
     from trcc.core.models import OverlayElementConfig, OverlayMode
-    from trcc.ui.gui.overlay_grid import OverlayGridPanel
     from trcc.ui.presentation.sensor_display import source_label
+    from trcc.ui.settings_panel.overlay_grid import OverlayGridPanel
 
-    grid = OverlayGridPanel()
+    grid = OverlayGridPanel(skin=gui_skin())
     qtbot.addWidget(grid)
     grid.load_configs([OverlayElementConfig(
         mode=OverlayMode.HARDWARE, mode_sub=1, main_count=0, sub_count=0,
@@ -4648,9 +4665,9 @@ def test_a_refilled_grid_shows_each_cells_own_reading(qtbot) -> None:
     """A delete shifts every later cell down one; each must show its NEW
     occupant's value, not the one it showed before (#301)."""
     from trcc.core.models import OverlayElementConfig, OverlayMode
-    from trcc.ui.gui.overlay_grid import OverlayGridPanel
+    from trcc.ui.settings_panel.overlay_grid import OverlayGridPanel
 
-    grid = OverlayGridPanel()
+    grid = OverlayGridPanel(skin=gui_skin())
     qtbot.addWidget(grid)
     grid.load_configs([
         OverlayElementConfig(mode=OverlayMode.HARDWARE, metric="cpu:temp"),
@@ -4662,3 +4679,71 @@ def test_a_refilled_grid_shows_each_cells_own_reading(qtbot) -> None:
 
     assert grid._cells[0]._live_value == "61"
     assert grid._cells[1]._live_value == ""
+
+
+def _weather_on(app: App) -> object:
+    """A module adding Outside (°C), publishing 21 -- the host keeps it."""
+    from trcc.core.models import ModuleManifest, ModuleMetric
+    from trcc.services.modules import ModuleScope
+
+    host = ModuleScope(app.module_services, ModuleManifest(
+        key="weather", title="Weather", summary="s", capabilities=("metrics",),
+        metrics=(ModuleMetric("outside", "Outside", "°C", "The air outside"),)))
+    host.metrics.publish("outside", 21.0)
+    return host
+
+
+def test_a_modules_reading_is_one_click_from_the_overlay(qtbot, gui_app: App) -> None:
+    """Item 10 A2: a module's own readings get their own Activity group, named
+    by the module's title -- no dashboard row to bind first -- with what they
+    measure as the tooltip, and a click adds the reading by its id.
+    MUTATION CHECK: drop the module groups from ``activity_rows``."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel
+
+    from trcc.core.commands import ReadSensors
+    from trcc.ui.gui.uc_activity_sidebar import UCActivitySidebar
+
+    _weather_on(gui_app)
+    sidebar = UCActivitySidebar()
+    qtbot.addWidget(sidebar)
+    added: list = []
+    sidebar.sensor_clicked.connect(added.append)
+    sidebar.set_panels([], gui_app.dispatch(ReadSensors()).readings, {"weather": "Weather"})
+
+    rows = [i for i in sidebar._sensor_items if i.sensor_id == "weather:outside:temp"]
+    assert sidebar._inner is not None
+    headers = [label.text() for label in sidebar._inner.findChildren(QLabel)]
+    assert len(rows) == 1 and rows[0].toolTip() == "The air outside"
+    assert any("WEATHER" in h for h in headers), headers
+    qtbot.mouseClick(rows[0], Qt.MouseButton.LeftButton)
+    assert [(c.mode.name, c.metric) for c in added] == [("HARDWARE", "weather:outside:temp")]
+
+
+def test_both_pickers_explain_a_modules_reading(qtbot, gui_app: App) -> None:
+    """The explanation a module gives a reading is each picker's tooltip --
+    the gui's dialog and qtgui's widget -- and qtgui's search finds it by
+    what it measures."""
+    from PySide6.QtCore import Qt
+
+    from trcc.ui.gui.assets import _PKG_ASSETS_DIR, set_assets_dir
+    from trcc.ui.gui.uc_sensor_picker import SensorPickerDialog
+    from trcc.ui.qtgui.sensor_picker import SensorPickerWidget
+
+    set_assets_dir(_PKG_ASSETS_DIR)
+    _weather_on(gui_app)
+    dlg = SensorPickerDialog(gui_app)
+    try:
+        tips = {r.sensor.id: r.toolTip() for r in dlg._rows}
+        assert tips["weather:outside:temp"] == "The air outside"
+    finally:
+        dlg._timer.stop()
+        dlg.deleteLater()
+
+    widget = SensorPickerWidget(gui_app, _bus(gui_app))
+    qtbot.addWidget(widget)
+    widget._refresh()
+    widget._search.setText("air outside")
+    shown = [widget._sensor_list.item(i) for i in range(widget._sensor_list.count())]
+    assert [(i.data(Qt.ItemDataRole.UserRole), i.toolTip()) for i in shown] == [
+        ("weather:outside:temp", "The air outside")]

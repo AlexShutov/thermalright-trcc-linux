@@ -29,6 +29,7 @@ import shutil
 import subprocess
 
 from ...core.ports import PackageManager
+from ._elevate import run_steps
 
 log = logging.getLogger(__name__)
 
@@ -57,7 +58,26 @@ def _run(argv: list[str]) -> str | None:
     return out or None
 
 
-class NoPackageManager(PackageManager):
+class _InTerminal(PackageManager):
+    """What every manager shares: running steps it was handed, in the user's
+    terminal (``_elevate.run_steps``) -- written once, not per manager."""
+
+    def run(self, steps: tuple[tuple[str, ...], ...]) -> int:
+        log.info("%s.run: %d step(s)", type(self).__name__, len(steps))
+        return run_steps(steps)
+
+    def remove_line(self, package: str) -> str:
+        """None to give -- a manager that has one says (``Pacman``)."""
+        log.debug("%s.remove_line: none for %s", type(self).__name__, package)
+        return ""
+
+    def page(self, package: str) -> str:
+        """No third-party collection with a page per package."""
+        log.debug("%s.page: none for %s", type(self).__name__, package)
+        return ""
+
+
+class NoPackageManager(_InTerminal):
     """The honest default: this OS cannot be asked.
 
     Returns None everywhere, so callers fall back to the static install hint.
@@ -83,7 +103,7 @@ class NoPackageManager(PackageManager):
         return ()
 
 
-class Rpm(PackageManager):
+class Rpm(_InTerminal):
     """Fedora / RHEL / CentOS Stream / Rocky / AlmaLinux.
 
     ``owns`` uses rpm rather than dnf: it reads the local rpmdb directly, needs
@@ -134,7 +154,21 @@ class Rpm(PackageManager):
         return argv
 
 
-class Pacman(PackageManager):
+class RpmOstree(Rpm):
+    """Fedora Atomic -- Silverblue, Kinoite, Bazzite, Bluefin, Aurora.
+
+    The rpmdb and dnf's cache answer as on Fedora; installing does not: the
+    root is an image, so a package is LAYERED onto the next one with
+    ``rpm-ostree install`` and arrives at the next boot (#338).
+    """
+
+    def install_argv(self, package: str) -> tuple[str, ...]:
+        argv = ("rpm-ostree", "install", package)
+        log.debug("RpmOstree.install_argv: %s", " ".join(argv))
+        return argv
+
+
+class Pacman(_InTerminal):
     """Arch and its family (CachyOS, Manjaro, EndeavourOS) -- ``pacman``.
 
     Measured 2026-11-04 in ``docker.io/library/archlinux`` (pacman 7.1.0):
@@ -152,6 +186,19 @@ class Pacman(PackageManager):
     pacman every file read as unowned, so the update hint could not tell an
     AUR package from TRCC's own.
     """
+
+    def remove_line(self, package: str) -> str:
+        """``pacman -R``: the package only, what depends on it untouched."""
+        line = f"sudo pacman -R {package}"
+        log.debug("Pacman.remove_line: %s", line)
+        return line
+
+    def page(self, package: str) -> str:
+        """The AUR page -- where a package that is not TRCC's own (#337,
+        honjow's rename of our PKGBUILD) and its maintainer are."""
+        page = f"https://aur.archlinux.org/packages/{package}"
+        log.debug("Pacman.page: %s", page)
+        return page
 
     def owns(self, path: str) -> str | None:
         """``pacman -Qqo`` -- the local package database, ~11 ms."""

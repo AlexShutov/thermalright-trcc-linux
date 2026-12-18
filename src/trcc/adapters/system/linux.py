@@ -22,6 +22,7 @@ import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -29,7 +30,7 @@ if TYPE_CHECKING:
 
 from ...core.errors import PermissionError_, TransportError
 from ...core.logs import per_frame
-from ...core.models import UsbPowerState
+from ...core.models import OUR_PACKAGE, UsbPowerState
 from ...core.ports import (
     AutostartManager,
     HotplugMonitor,
@@ -50,7 +51,7 @@ from ..sensors.gpu_detect import (
 from ..visual._gl import EglSurface
 from ..visual.sound import MonitorSoundInput
 from ._autostart import SystemdUserService
-from ._base import RELEASES_URL, BaseOS, BasePaths, download_and_install
+from ._base import RELEASES_URL, BaseOS, BasePaths, download_and_install, package_owner
 from ._desktop_entry import XdgDesktopEntry
 from ._module_devices import LinuxModuleDevices, NixosModuleDevices
 from ._polkit_install import POLKIT_POLICY
@@ -447,7 +448,7 @@ class LinuxFamily:
     #: or "" where we ship none (the hint then points at the release page).
     package_upgrade: str = ""
     #: The upgrade line, with a ``{pkg}`` slot, for a package that installed
-    #: TRCC but is NOT TRCC's own (:data:`_OUR_PACKAGE`) -- the AUR's
+    #: TRCC but is NOT TRCC's own (:data:`OUR_PACKAGE`) -- the AUR's
     #: ``thermalright-trcc`` (#333).  "" where the family's manager cannot
     #: name an owner, and the hint stays :attr:`package_upgrade`.
     foreign_upgrade: str = ""
@@ -455,11 +456,38 @@ class LinuxFamily:
     #: :data:`_LINUX_INSTALL_PKGS`.  A missing row means "unconfirmed", not
     #: "same as Debian" — guessing is what #207 was.
     packages: Mapping[str, str] = field(default_factory=dict)
+    #: The commands that get an ffmpeg decoding every format, where this
+    #: family's own leaves some out; () where it does not.  Argument lists,
+    #: run without a shell (``Platform.install_full_ffmpeg``); the hint shown
+    #: is the same steps joined (``Platform.full_ffmpeg_hint``) -- one fact.
+    full_ffmpeg_steps: tuple[tuple[str, ...], ...] = ()
 
 
-#: The name every TRCC release package goes by (rpm, deb, pacman): an owner
-#: by any other name installed TRCC some other way (#333).
-_OUR_PACKAGE = "trcc-linux"
+
+#: The rpm families' tools -- Fedora, EL and Fedora Atomic name the same ones.
+#: Advised by BINARY PATH, not package name.  The shared names are wrong here:
+#:   p7zip  -> 7zip-standalone, which ships 7za and no 7z.  TRCC takes 7za as
+#:             7-Zip now (core.toolchain's aliases), so this one no longer
+#:             fails -- but /usr/bin/7z names the full 7-Zip, which it is.
+#:   ffmpeg -> not in stock Fedora at all (that is RPM Fusion)
+#: A corrected NAME only trades one wrong answer for another, because which
+#: package owns the binary depends on the user's repos:
+#:   /usr/bin/ffmpeg  stock -> ffmpeg-free  ·  +RPM Fusion -> ffmpeg
+#: On RHEL/Rocky/Alma both are EPEL-only (el9/el10_2/el10_3).  Measured on
+#: Fedora CoreOS 45 (2026-11-12): ``rpm-ostree install /usr/bin/7z`` -> 7zip.
+#: Read-only: three records share it.
+_RPM_PACKAGES: Mapping[str, str] = MappingProxyType({
+    "pynvml": "python3-pynvml",
+    "7z": "/usr/bin/7z",
+    "ffmpeg": "/usr/bin/ffmpeg",
+    # By name: Fedora ships it in /usr/bin, EL in /usr/sbin (AppStream).
+    "sensors-detect": "lm_sensors",
+    # Repology, 2026-12-02: Fedora 43 and CentOS Stream 10 name both so.
+    "dbus-gi": "python3-dbus python3-gobject",
+    # What the RPM itself Requires (release.yml).
+    "libusb": "libusb1",
+    "hidapi": "python3-hidapi",
+})
 
 #: Probe order, first match wins.  Preserved exactly from the class tuple it
 #: replaced: it is NOT definition order, and a machine with two managers gets
@@ -468,27 +496,28 @@ _FAMILIES: tuple[LinuxFamily, ...] = (
     LinuxFamily(
         name="Fedora-family", manager="dnf",
         install_cmd="sudo dnf install {pkg}",
-        package_upgrade=f"sudo dnf install {RELEASES_URL}/download/trcc-linux-latest.noarch.rpm",
-        # Advised by BINARY PATH, not package name.  Both shared names are
-        # wrong here and both fail in a way that looks like success:
-        #   p7zip  -> 7zip-standalone, ships ['7za'] and NO 7z
-        #   ffmpeg -> not in stock Fedora at all (that is RPM Fusion)
-        # A corrected NAME only trades one wrong answer for another, because
-        # which package owns the binary depends on the user's repos:
-        #   /usr/bin/ffmpeg  stock -> ffmpeg-free  ·  +RPM Fusion -> ffmpeg
-        # On RHEL/Rocky/Alma both are EPEL-only (el9/el10_2/el10_3).
-        packages={"pynvml": "python3-pynvml",
-                  "7z": "/usr/bin/7z",
-                  "ffmpeg": "/usr/bin/ffmpeg",
-                  # By name: Fedora ships it in /usr/bin, EL in /usr/sbin.
-                  "sensors-detect": "lm_sensors"},
+        # One RPM per Fedora Python (release.yml); the shell picks the one
+        # built for this Fedora, as doc/GUIDE_INSTALL.md does.
+        package_upgrade=(f"sudo dnf install {RELEASES_URL}/download/"
+                         "trcc-linux-latest.fc$(rpm -E %fedora).noarch.rpm"),
+        packages=_RPM_PACKAGES,
+        # Stock ffmpeg-free cannot decode HEVC (measured 2026-11-05, Fedora
+        # 42 and 44: "no decoder found for: hevc").  RPM Fusion's own two
+        # steps, rpmfusion.org/Configuration and /Howto/Multimedia.
+        full_ffmpeg_steps=(
+            ("sudo", "dnf", "install", "https://mirrors.rpmfusion.org/free/fedora/"
+             "rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"),
+            ("sudo", "dnf", "swap", "ffmpeg-free", "ffmpeg", "--allowerasing")),
     ),
     LinuxFamily(
         name="Debian-family", manager="apt",
         install_cmd="sudo apt install {pkg}",
         package_upgrade=download_and_install("trcc-linux-latest_all.deb",
                                              "sudo apt install"),
-        packages={"pynvml": "python3-pynvml", "sensors-detect": "lm-sensors"},
+        packages={"pynvml": "python3-pynvml", "sensors-detect": "lm-sensors",
+                  "dbus-gi": "python3-dbus python3-gi",   # Repology 2026-12-02
+                  # What the .deb itself Depends on (release.yml).
+                  "libusb": "libusb-1.0-0", "hidapi": "python3-hid"},
     ),
     LinuxFamily(
         name="Arch-family", manager="pacman",
@@ -498,26 +527,51 @@ _FAMILIES: tuple[LinuxFamily, ...] = (
         # -Syu, as Arch requires: a bare -S of one package is a partial upgrade.
         # The comment keeps the line copy-pasteable.
         foreign_upgrade=("yay -Syu {pkg}   # or paru -Syu -- {pkg} comes from "
-                         "the AUR, not TRCC's own " + _OUR_PACKAGE),
+                         "the AUR, not TRCC's own " + OUR_PACKAGE),
         # Arch names it differently, and advising Debian's name here is #207.
-        packages={"pynvml": "python-nvidia-ml-py", "sensors-detect": "lm_sensors"},
+        packages={"pynvml": "python-nvidia-ml-py", "sensors-detect": "lm_sensors",
+                  "dbus-gi": "python-dbus python-gobject",   # Repology 2026-12-02
+                  # The Arch package's own depend (release.yml).  No hidapi
+                  # row: python-hid and python-hidapi conflict there (#293).
+                  "libusb": "libusb"},
     ),
     LinuxFamily(
         name="SUSE-family", manager="zypper",
         install_cmd="sudo zypper install {pkg}",
-        packages={"pynvml": "python3-pynvml", "sensors-detect": "sensors"},
+        # dbus-gi, libusb, hidapi: each resolved by a dry-run `zypper install` on
+        # Tumbleweed, 2026-12-03 (python3-* are aliases of python313-*).
+        packages={"pynvml": "python3-pynvml", "sensors-detect": "sensors",
+                  "dbus-gi": "python3-dbus-python python3-gobject",
+                  "libusb": "libusb-1_0-0", "hidapi": "python3-hidapi"},
+        # Stock ffmpeg leaves out HEVC on Tumbleweed (9.0.2) and Leap 16
+        # (7.1.5).  openSUSE's own route, doc.opensuse.org/.../codecs: opi
+        # adds Packman for this release and swaps ffmpeg; measured to play
+        # HEVC on both, 2026-11-05.  opi, not Packman's URL: Packman is
+        # reported to close on 2026-12-31, and opi is what openSUSE keeps.
+        # -n (non-interactive): setup runs it only after the user said yes to
+        # this very line, and fed answers through a pipe opi's menu recursed
+        # until it crashed (measured); -n is the form measured to work.
+        full_ffmpeg_steps=(("sudo", "zypper", "install", "opi"), ("opi", "-n", "codecs")),
     ),
     LinuxFamily(
         name="Void", manager="xbps-install",
         install_cmd="sudo xbps-install {pkg}",
         # Its index lists no commands for lm_sensors; it run-depends on perl,
         # and sensors-detect is the package's one Perl script.
-        packages={"sensors-detect": "lm_sensors"},
+        # Read from Void's index, 2026-12-03.  python3-hidapi, not python3-hid:
+        # that is another binding with the same import name (#293).
+        packages={"sensors-detect": "lm_sensors",
+                  "dbus-gi": "python3-dbus python3-gobject",
+                  "libusb": "libusb", "hidapi": "python3-hidapi"},
     ),
     LinuxFamily(
         name="Alpine", manager="apk",
         install_cmd="sudo apk add {pkg}",
-        packages={"sensors-detect": "lm-sensors-detect"},   # split out of lm-sensors
+        # Read from Alpine's index, 2026-12-03; sensors-detect is split out of
+        # lm-sensors.
+        packages={"sensors-detect": "lm-sensors-detect",
+                  "dbus-gi": "py3-dbus py3-gobject3",
+                  "libusb": "libusb", "hidapi": "py3-hidapi"},
     ),
     LinuxFamily(
         name="NixOS", manager="nix-env",
@@ -536,11 +590,35 @@ _FAMILIES: tuple[LinuxFamily, ...] = (
 _EL_FAMILY = LinuxFamily(
     name="EL-family", manager="dnf",
     install_cmd="sudo dnf install {pkg}",
-    packages={"pynvml": "python3-pynvml",
-              "7z": "/usr/bin/7z",
-              "ffmpeg": "/usr/bin/ffmpeg",
-              "sensors-detect": "lm_sensors"},     # AppStream, /usr/sbin
+    packages=_RPM_PACKAGES,
+    # EPEL's ffmpeg-free leaves out HEVC as Fedora's does.  RPM Fusion's EL
+    # repo (rpmfusion.org/Configuration) and the same swap; measured on Rocky
+    # 9 to play HEVC, 2026-11-05.  EPEL and CRB are already on wherever
+    # ffmpeg-free is installed -- it does not install without them.
+    full_ffmpeg_steps=(
+        ("sudo", "dnf", "install", "--nogpgcheck", "https://mirrors.rpmfusion.org/free/el/"
+         "rpmfusion-free-release-$(rpm -E %rhel).noarch.rpm"),
+        ("sudo", "dnf", "swap", "ffmpeg-free", "ffmpeg", "--allowerasing")),
 )
+
+#: Fedora Atomic -- Silverblue, Kinoite, Bazzite, Bluefin, Aurora.  dnf may be
+#: there, but the root is an image: a package is LAYERED with rpm-ostree and
+#: arrives at the next boot, so ``sudo dnf install`` fails and the RPM Fusion
+#: swap cannot run (#338).  A layered TRCC is swapped, never upgraded in place:
+#: ``uninstall --install`` is one transaction (rpm-ostree's
+#: rpmostree-pkg-builtins.cxx; not yet run here).  Bazzite ships a full ffmpeg;
+#: a Silverblue that does not is not offered a swap it cannot make.
+_ATOMIC_FAMILY = LinuxFamily(
+    name="Fedora-Atomic", manager="rpm-ostree",
+    install_cmd="rpm-ostree install {pkg} && systemctl reboot",
+    package_upgrade=(f"rpm-ostree uninstall trcc-linux --install {RELEASES_URL}/download/"
+                     "trcc-linux-latest.fc$(rpm -E %fedora).noarch.rpm && systemctl reboot"),
+    packages=_RPM_PACKAGES,
+)
+
+#: Written at boot on an ostree-booted root (ostree-prepare-root); a tool that
+#: must know whether the root is an image tests for it.
+_OSTREE_BOOTED = Path("/run/ostree-booted")
 
 #: ``ID=`` values that mean Enterprise Linux, and the ``ID_LIKE`` token that
 #: covers the rebuilds this list does not name.
@@ -563,6 +641,11 @@ _UNCONFIRMED_FALLBACK: dict[str, str] = {
     "pynvml": "pip install nvidia-ml-py",
     # lm-sensors (Debian), lm_sensors (Fedora, Arch), sensors (openSUSE).
     "sensors-detect": "install lm-sensors (lm_sensors) with your package manager",
+    # dbus-python + PyGObject: python3-dbus/python3-gi (Debian),
+    # python3-gobject (Fedora), python-* (Arch) -- confirmed per family above.
+    "dbus-gi": "install dbus-python and PyGObject with your package manager",
+    "libusb": "install libusb-1.0 with your package manager",
+    "hidapi": "install the hidapi Python module (pip install hidapi, or your distro's package)",
 }
 
 # Tools whose package name DIFFERS per distro.  One name for all of Linux is a
@@ -599,6 +682,14 @@ def _os_release_ids(text: str | None = None) -> tuple[str, str]:
     return ident, like
 
 
+def _is_ostree_booted(marker: Path = _OSTREE_BOOTED) -> bool:
+    """Is the running root an ostree image -- Fedora Atomic, Bazzite?  The
+    package-manager probe cannot tell: dnf may be on PATH there too."""
+    booted = marker.exists() and shutil.which("rpm-ostree") is not None
+    log.debug("_is_ostree_booted: %s -> %s", marker, booted)
+    return booted
+
+
 def _is_enterprise_linux(text: str | None = None) -> bool:
     """Does /etc/os-release describe RHEL or a rebuild of it?
 
@@ -614,6 +705,31 @@ def _is_enterprise_linux(text: str | None = None) -> bool:
     hit = ident in _EL_IDS or "rhel" in like.split()
     log.debug("_is_enterprise_linux: ID=%r ID_LIKE=%r -> %s", ident, like, hit)
     return hit
+
+
+def _epel_enablement(text: str | None = None) -> str:
+    """The line that turns EPEL on, with the CRB repository it needs.
+
+    EPEL packages need CRB: on Rocky 9, EPEL's ffmpeg-free would not install
+    without it ("nothing provides ladspa"), measured 2026-11-05 -- the hint
+    said ``dnf install epel-release`` alone until then.  EPEL's guide
+    (docs.fedoraproject.org/en-US/epel/getting-started) gives two forms.  A
+    rebuild (Rocky, Alma, CentOS Stream) has epel-release in its own repos and
+    names the repo ``crb`` -- measured on Rocky 9.  RHEL has neither: CRB is
+    enabled through subscription-manager and epel-release comes from Fedora's
+    URL -- from the guide, not run here (no RHEL subscription).
+    """
+    ident, _ = _os_release_ids(text)
+    if ident == "rhel":
+        line = ("sudo subscription-manager repos --enable "
+                "codeready-builder-for-rhel-$(rpm -E %rhel)-$(arch)-rpms"
+                " && sudo dnf install https://dl.fedoraproject.org/pub/epel/"
+                "epel-release-latest-$(rpm -E %rhel).noarch.rpm")
+    else:
+        line = (f"sudo dnf install {_EPEL} dnf-plugins-core"
+                " && sudo dnf config-manager --set-enabled crb")
+    log.debug("_epel_enablement: ID=%r -> %s", ident, line)
+    return line
 
 
 def _is_nixos(text: str | None = None) -> bool:
@@ -971,6 +1087,7 @@ class LinuxOS(BaseOS, key="linux"):
         """
         super().__init__()
         self._family = family if family is not None else self._detect_family()
+        self._full_ffmpeg_steps = self._family.full_ffmpeg_steps   # Platform.full_ffmpeg_hint
         log.info("LinuxOS: family=%s manager=%s",
                  self._family.name, self._family.manager or "(none)")
 
@@ -980,8 +1097,12 @@ class LinuxOS(BaseOS, key="linux"):
 
         ``sys.platform`` is "linux" on every distro, so the manager is the only
         thing that distinguishes them.  Hundreds of distros, a handful of
-        managers.
+        managers.  An ostree-booted root comes first: it layers packages
+        whichever managers are on PATH (#338).
         """
+        if _is_ostree_booted():
+            log.info("LinuxOS._detect_family: ostree-booted -- Fedora Atomic")
+            return _ATOMIC_FAMILY
         for candidate in _FAMILIES:
             if shutil.which(candidate.manager):
                 log.debug("LinuxOS._detect_family: found %s",
@@ -1017,7 +1138,11 @@ class LinuxOS(BaseOS, key="linux"):
         writing them from documentation is what put four wrong package names
         in the tables this replaces.
         """
-        from ._packages import NoPackageManager, Pacman, Rpm
+        from ._packages import NoPackageManager, Pacman, Rpm, RpmOstree
+        if self._family.manager == "rpm-ostree":
+            log.info("%s._build_packages: rpm, layered with rpm-ostree",
+                     type(self).__name__)
+            return RpmOstree()
         if self._family.manager == "dnf":
             log.info("%s._build_packages: rpm", type(self).__name__)
             return Rpm()
@@ -1039,13 +1164,9 @@ class LinuxOS(BaseOS, key="linux"):
         Telling an AUR install to ``pacman -U`` trcc-linux names a second
         package owning the same files, which pacman refuses (#333)."""
         if self.install_method() == "package":
-            # Only a family that can name an owner asks (``foreign_upgrade``).
-            owner = None
-            if self._family.foreign_upgrade:
-                import trcc
-                owner = self.packages().owns(str(Path(trcc.__file__).resolve()))
-                log.info("upgrade_hint: TRCC's files belong to %s", owner)
-            if owner not in (None, _OUR_PACKAGE):
+            # Only a family that can say something with an owner asks.
+            owner = package_owner(self) if self._family.foreign_upgrade else None
+            if owner not in (None, OUR_PACKAGE):
                 hint = self._family.foreign_upgrade.format(pkg=owner)
                 log.info("upgrade_hint: %s installed by %s -> %s",
                          self._family.name, owner, hint)
@@ -1096,7 +1217,7 @@ class LinuxOS(BaseOS, key="linux"):
             log.warning("_with_epel: could not check %s (%s)", _EPEL, e)
             return command
         log.info("_with_epel: EL without EPEL — prefixing enablement")
-        return f"sudo dnf install {_EPEL} && {command}"
+        return f"{_epel_enablement()} && {command}"
 
     def permission_denied_hint(self) -> str:
         """Why an open was refused — told by whether OUR udev rules exist.

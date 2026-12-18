@@ -23,9 +23,9 @@ from pathlib import Path
 from threading import RLock
 from typing import Any, Literal, TypeGuard, TypeVar, cast, get_args
 
-from ..core._colors import rgb_rows
+from ..core._colors import rgb_refusal, rgb_rows
 from ..core._safe import load_json_or_default
-from ..core.errors import ConfigError
+from ..core.errors import ConfigError, NotADeviceKey
 from ..core.led_models import (
     RETIRED_OPENRGB_MODE,
     LedDeviceSettings,
@@ -37,22 +37,30 @@ from ..core.logs import per_frame
 from ..core.models import (
     DATE_FORMATS,
     DEFAULT_REFRESH_INTERVAL_S,
-    DISPLAY_SOURCE_FIELDS,
     MAX_REFRESH_INTERVAL_S,
     MIN_REFRESH_INTERVAL_S,
     RECENT_COLOR_DEFAULT,
     RECENT_COLOR_SLOTS,
     TIME_FORMATS,
+    BackgroundChoice,
     BackgroundMode,
     DeviceSettings,
     FitMode,
+    InsetChoice,
+    InsetCorner,
+    InsetSize,
     ModuleAsks,
     ModuleInstall,
     OrientationState,
     OverlayElement,
     TempUnit,
+    ThemeBackground,
+    background_choice_from_fields,
+    canonical_device_key,
+    is_device_key,
 )
 from ..core.ports import Paths
+from ..core.registry import names_a_product
 
 #: What a panel keeps per theme folder (``OrientationState``), by field name --
 #: derived, so a field added there is swapped without being listed again.
@@ -170,12 +178,16 @@ _PRE_CUTOVER_CONFIG_FILE = "trcc-next.json"
 #                         ``openrgb_*``, ``ram_effects``, ``rgb_lights`` and
 #                         ``aura_argb_leds`` move, under the same names, into
 #                         its own section.  ``_migrate_app`` moves them.
+#   8                     a panel's background is ONE choice, ``background``
+#                         (``BackgroundChoice``), not four nullable fields;
+#                         ``_fold_background`` derives it from them and drops
+#                         them.
 #
 # Every config written before the bump carries ``[]`` for the majority of
 # users who never edited an overlay, so reading one at face value under v2
 # would blank their overlay.  ``_migrate`` reinterprets those as ``None``,
 # which is the state ``LoadTheme``'s restore branch then seeds from the theme.
-_SCHEMA_VERSION = 7
+_SCHEMA_VERSION = 8
 
 #: The module the pre-6 visual fields belong to -- data, not an import.
 _VISUALIZER = "visualizer"
@@ -358,6 +370,7 @@ class Settings:
         frame_log.debug("for_device: key=%s", key)
         with self._lock:
             if key not in self._devices:
+                _require_device_key(key)
                 self._devices[key] = self._seed_for(key)
             return self._devices[key]
 
@@ -411,6 +424,7 @@ class Settings:
                 log.info("seed_mount_orientation: %s already configured "
                          "(orientation=%d) — not re-seeding", key, current)
                 return current
+            _require_device_key(key)
             degrees = 90 if portrait_mounted else 0
             self._devices[key] = DeviceSettings(
                 orientation=degrees,
@@ -587,27 +601,30 @@ class Settings:
             self.for_device(key).released = released
             self._save()
 
+    def set_inset(self, key: str, choice: InsetChoice | None) -> None:
+        """Put a module's picture in a box over *key*'s theme, or take the
+        box away (``None``) -- the one writer of ``DeviceSettings.inset``."""
+        log.info("set_inset: key=%s %s -> %s", key, self.for_device(key).inset,
+                 choice)
+        with self._lock:
+            self.for_device(key).inset = choice
+            self._save()
+
+    def set_module_overlay(self, key: str, module: str | None) -> None:
+        """Draw *module*'s transparent picture ON TOP of *key*'s theme, or
+        take the overlay away (``None``) -- the one writer of
+        ``DeviceSettings.module_overlay``."""
+        log.info("set_module_overlay: key=%s %s -> %s", key,
+                 self.for_device(key).module_overlay, module)
+        with self._lock:
+            self.for_device(key).module_overlay = module
+            self._save()
+
     def set_mask_visible(self, key: str, visible: bool) -> None:
         """Toggle mask visibility for the device."""
         log.info("set_mask_visible: key=%s visible=%s", key, visible)
         with self._lock:
             self.for_device(key).mask_visible = visible
-            self._save()
-
-    def set_background_path(self, key: str, path: str | None) -> None:
-        """Set the cloud-background override (video path) for a device.
-
-        Passing ``None`` clears the override — the device falls back to
-        the active theme's bundled background.  LoadCloudTheme sets it;
-        the GUI's local-theme click handler (and ``LoadTheme`` for any
-        non-cloud path) should clear it so picking a local theme reverts
-        to the theme's own background.
-        """
-        log.info("set_background_path: key=%s path=%s", key, path)
-        with self._display_write(key) as dev:
-            dev.background_path = path
-            if path is not None:   # display-source toggles are mutually exclusive
-                _only_source(dev, "background_path")
             self._save()
 
     def set_screencast_region(
@@ -647,42 +664,6 @@ class Settings:
             dev.screencast_hide_border = hide_border
             self._save()
 
-    def set_media_player_uri(self, key: str, uri: str | None) -> None:
-        """Set (or clear with ``None``) the device's media-player source URI.
-
-        A URI — a local path or a URL/stream.  The media-player toggle's
-        persisted state — SaveTheme bakes it into a theme's ``media_player`` ref
-        and a reload resumes it.  Mutually exclusive with the other display
-        sources, so setting it clears the background + screencast.
-        """
-        log.info("set_media_player_uri: key=%s uri=%s", key, uri)
-        with self._display_write(key) as dev:
-            dev.media_player_uri = uri
-            if uri is not None:
-                _only_source(dev, "media_player_uri")
-            self._save()
-
-    def set_module_source(self, key: str, module: str | None) -> None:
-        """Set (or clear with ``None``) the module drawing the device's
-        background.  Mutually exclusive with the other display sources, so
-        setting it clears them, a waiting theme background included."""
-        log.info("set_module_source: key=%s module=%s", key, module)
-        with self._display_write(key) as dev:
-            dev.module_source = module
-            if module is not None:
-                _only_source(dev, "module_source")
-            self._save()
-
-    def set_module_overlay(self, key: str, module: str | None) -> None:
-        """Set (or clear with ``None``) the module drawing an OVERLAY layer on
-        panel *key*'s theme.  Unlike ``set_module_source`` this is NOT a
-        display source, so it never clears the other sources nor the theme's
-        background -- the theme keeps playing beneath the overlay."""
-        log.info("set_module_overlay: key=%s module=%s", key, module)
-        with self._display_write(key) as dev:
-            dev.module_overlay = module
-            self._save()
-
     def module_themes_moved(self) -> bool:
         """Whether the one-time move of module themes has run."""
         done = self._app.module_themes_moved is True
@@ -714,6 +695,41 @@ class Settings:
                 self._save()
         log.info("rename_theme_path: %s -> %s (%d reference(s))", old, new, changed)
         return changed
+
+    def set_background(self, key: str, choice: BackgroundChoice) -> None:
+        """The user chose *choice* for *key*'s background -- the one writer.
+        Whatever was chosen before is replaced.
+
+        Choosing a picture, a video, the media player or a module also ends a
+        running cast and a theme background still waiting for its module, as
+        picking any source always has (the old ``_only_source``): left, the
+        cast captured over the pick, and the module coming on put the waiting
+        background over it.  The theme's own (a picked theme) leaves both to
+        ``LoadTheme``, which decides them for the theme it loads."""
+        with self._display_write(key) as dev:
+            log.info("set_background: key=%s %s -> %s (cast %s, waiting %s)",
+                     key, dev.background, choice, dev.screencast_region,
+                     dev.pending_background)
+            dev.background = choice
+            if not isinstance(choice, ThemeBackground):
+                dev.screencast_region = None
+                dev.pending_background = None
+            self._save()
+
+    def end_background(self, key: str,
+                       *kinds: type[BackgroundChoice]) -> bool:
+        """A choice of one of *kinds* ended: *key*'s background is the
+        theme's own again.  Any other choice stands.  Whether one ended."""
+        with self._display_write(key) as dev:
+            if not isinstance(dev.background, kinds):
+                log.debug("end_background: %s keeps %s (ends only %s)", key,
+                          dev.background, [k.kind for k in kinds])
+                return False
+            log.info("end_background: %s %s -> the theme's", key,
+                     dev.background)
+            dev.background = ThemeBackground()
+            self._save()
+            return True
 
     def set_pending_background(self, key: str, ref: str | None) -> None:
         """A theme's module background *ref* waiting for its module to come
@@ -892,6 +908,7 @@ class Settings:
         frame_log.debug("for_led: key=%s", key)
         with self._lock:
             if key not in self._led_devices:
+                _require_device_key(key)
                 self._led_devices[key] = (_inherited(self._led_devices, key)
                                           or LedDeviceSettings())
             return self._led_devices[key]
@@ -1082,11 +1099,8 @@ class Settings:
     ) -> None:
         """Set the solid-color background used when background_mode='color'."""
         log.info("set_overlay_background: key=%s color=%s", key, color)
-        for label, value in zip("rgb", color, strict=False):
-            if not 0 <= value <= 255:
-                raise ValueError(
-                    f"{label} channel out of range (0-255): {value}",
-                )
+        if (why := rgb_refusal(color)) is not None:
+            raise ValueError(why)
         with self._lock:
             self.for_device(key).overlay_background = color
             self._save()
@@ -1105,11 +1119,8 @@ class Settings:
         oldest -- ``UCXiTongXianShiBackupColorSave``'s shift register.  A
         repeat is kept, as the C# keeps it."""
         log.info("remember_color: key=%s color=%s", key, color)
-        for label, value in zip("rgb", color, strict=False):
-            if not 0 <= value <= 255:
-                raise ValueError(
-                    f"{label} channel out of range (0-255): {value}",
-                )
+        if (why := rgb_refusal(color)) is not None:
+            raise ValueError(why)
         with self._lock:
             device = self.for_device(key)
             device.recent_colors = [tuple(color), *device.recent_colors][
@@ -1262,11 +1273,12 @@ class Settings:
             for field_name, value in app_data.items():
                 if hasattr(self._app, field_name):
                     setattr(self._app, field_name, value)
-            for key, data in raw.get("devices", {}).items():
+            for key, data in _by_canonical_key(raw.get("devices", {})).items():
                 self._devices[key] = _device_settings_from_dict(
                     _migrate_device(data, schema, key),
                 )
-            for key, data in raw.get("led_devices", {}).items():
+            for key, data in _by_canonical_key(
+                    raw.get("led_devices", {})).items():
                 self._led_devices[key] = _led_settings_from_dict(
                     _migrate_led(data, schema, key),
                 )
@@ -1280,7 +1292,7 @@ class Settings:
         payload = {
             "schema": _SCHEMA_VERSION,
             "app": asdict(self._app),
-            "devices": {k: asdict(v) for k, v in self._devices.items()},
+            "devices": {k: _device_json(v) for k, v in self._devices.items()},
             "led_devices": {k: asdict(v) for k, v in self._led_devices.items()},
         }
         tmp = path.with_suffix(".json.tmp")
@@ -1347,12 +1359,88 @@ def resolve_config_path(paths: Paths) -> Path:
 # =========================================================================
 
 
+def _device_json(dev: DeviceSettings) -> dict[str, Any]:
+    """One device's saved form.  ``asdict`` flattens the background choice
+    to its bare fields and loses which kind it is, so it is saved as its own
+    ``to_json``."""
+    saved = asdict(dev)
+    saved["background"] = dev.background.to_json()
+    log.debug("_device_json: background %s", saved["background"])
+    return saved
+
+
 def _json_default(obj: Any) -> Any:
     """Coerce tuples → lists (JSON has no tuple type)."""
     log.debug("_json_default: obj=%s", obj)
     if isinstance(obj, tuple):
         return list(obj)
     raise TypeError(f"{type(obj).__name__} is not JSON-serialisable")
+
+
+def _require_device_key(key: str) -> None:
+    """Refuse to make a settings entry under *key* unless it names a device.
+
+    About forty Commands reach their device's settings before anything else
+    looks at the key, so one sent with no device -- a window whose selection
+    is still empty, ``trcc display brightness "" 50`` -- filed a default entry
+    under ``''`` that every later save wrote out again.  Every entry is made
+    through here, so it is refused once, for all of them.
+
+    A well-formed key is not enough: ``dead:beef`` is shaped like a device
+    and names none, and was accepted until 2026-11-13.  A known product that
+    is merely unplugged still gets its entry -- it can be set up ahead.
+    """
+    if (why := _why_not_a_device(key)) is None:
+        return
+    log.warning("_require_device_key: no settings for %r -- %s", key, why)
+    raise NotADeviceKey(why)
+
+
+def _why_not_a_device(key: str) -> str | None:
+    """Why *key* names no device TRCC drives, or None when it names one."""
+    if names_a_product(key):
+        why = None
+    elif not is_device_key(key):
+        why = f"{key!r} is not a device -- expected 'vvvv:pppp'"
+    else:
+        why = (f"no TRCC device has the id {key!r} -- 'trcc device list' "
+               "shows the ones plugged in")
+    log.debug("_why_not_a_device: %r -> %s", key, why)
+    return why
+
+
+def _by_canonical_key(entries: dict[str, Any]) -> dict[str, Any]:
+    """Each device's saved entry under its one key spelling (#334).
+
+    Before Commands held keys canonical, ``87AD:70DB`` typed into the API got
+    an entry of its own beside ``87ad:70db`` -- settings nothing reads, so a
+    brightness set through it never reached the panel.  When both exist the
+    canonical one is what the panel has been using, so it wins; a lone
+    non-canonical entry is kept under the canonical key.  An entry under a key
+    that names no device at all (``''`` or ``dead:beef``, see
+    :func:`_require_device_key`) is dropped.
+    """
+    merged: dict[str, Any] = {}
+    for key, data in entries.items():
+        if (why := _why_not_a_device(key)) is not None:
+            log.warning("_by_canonical_key: dropped the settings saved under "
+                        "%r -- %s", key, why)
+            continue
+        canonical = canonical_device_key(key)
+        if canonical == key:
+            merged[key] = data
+        elif canonical in entries:
+            log.warning("_by_canonical_key: dropped the settings saved under "
+                        "%r -- %r holds this device's", key, canonical)
+        elif canonical in merged:
+            log.warning("_by_canonical_key: dropped the settings saved under "
+                        "%r -- another spelling of %r came first", key,
+                        canonical)
+        else:
+            log.info("_by_canonical_key: settings saved under %r now live "
+                     "under %r", key, canonical)
+            merged[canonical] = data
+    return merged
 
 
 def _migrate_device(
@@ -1397,7 +1485,27 @@ def _migrate_device(
         _fold_clock_formats(out, key)
     if schema < 6:
         _fold_visual(out, key)
+    if schema < 8:
+        _fold_background(out, key)
     return out
+
+
+def _fold_background(data: dict[str, Any], key: str) -> None:
+    """v7 -> v8: the panel's ONE background choice, from the fields that
+    held it -- what the panel showed before the upgrade, it shows after."""
+    def text(name: str) -> str | None:
+        value = data.get(name)
+        found = value if isinstance(value, str) and value else None
+        log.debug("_fold_background: %s %s = %r", key, name, found)
+        return found
+
+    choice = background_choice_from_fields(
+        text("background_path"), text("media_player_uri"),
+        text("module_source"), text("current_theme"))
+    for old in ("background_path", "media_player_uri", "module_source"):
+        data.pop(old, None)
+    data["background"] = choice.to_json()
+    log.info("_fold_background: %s -> %s", key, choice)
 
 
 def _fold_visual(data: dict[str, Any], key: str) -> None:
@@ -1556,21 +1664,6 @@ def _tuple_of(size: int,
     return convert
 
 
-def _only_source(dev: DeviceSettings, keep: str) -> None:
-    """Clear every display source on *dev* but *keep* -- one at a time, the
-    fields being ``DISPLAY_SOURCE_FIELDS``, the one list -- and a theme's
-    module background still waiting for its module: the source chosen now
-    replaces it.  Left waiting, the module coming on put it over the user's
-    later cast, and a restore resumed it in place of their media player
-    (measured 2026-11-04)."""
-    log.debug("_only_source: keep %s (waiting background %s dropped)", keep,
-              dev.pending_background)
-    for name in DISPLAY_SOURCE_FIELDS:
-        if name != keep:
-            setattr(dev, name, None)
-    dev.pending_background = None
-
-
 def _led_mode(value: int) -> LEDMode | None:
     """A saved LED mode -- the retired OpenRGB one (6) as STATIC: OpenRGB is
     automatic now, so the cooler loses nothing (#160, #333); an unknown one
@@ -1609,6 +1702,23 @@ def _screencast_region(value: Any) -> Any:
     if isinstance(value, list) and len(value) == 5:
         return (*value[:4], bool(value[4]))
     return value
+
+
+def _inset(value: Any) -> Any:
+    """``{"module", "corner", "size", "over_metrics"}`` -> ``InsetChoice``;
+    a box saved before ``over_metrics`` existed sits under the metrics, as it
+    did.  Anything unreadable is no box, never a failed load."""
+    log.debug("_inset: %r", value)
+    if value is None:
+        return None
+    try:
+        return InsetChoice(module=str(value["module"]),
+                           corner=InsetCorner(value["corner"]),
+                           size=InsetSize(value["size"]),
+                           over_metrics=bool(value.get("over_metrics", False)))
+    except (KeyError, TypeError, ValueError) as e:
+        log.warning("_inset: %r unreadable (%s) -- no box", value, e)
+        return _DROP
 
 
 def _overlay_elements(value: Any) -> Any:
@@ -1651,11 +1761,13 @@ _FROM_JSON: dict[str, Callable[[Any], Any]] = {
     "overlay_background": _tuple_of(3),
     "recent_colors": _rgb_list,
     "screencast_region": _screencast_region,
+    "inset": _inset,
     "screencast_rect": _tuple_of(4, int),
     "user_overlay_elements": _overlay_elements,
     "entered_with": _orientation_state,
     "orientation_slots": _orientation_slots,
     "module_settings": _sections,
+    "background": BackgroundChoice.from_json,
 }
 
 

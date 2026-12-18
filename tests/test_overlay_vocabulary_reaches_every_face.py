@@ -140,7 +140,7 @@ def test_the_gui_carries_the_whole_vocabulary_through_config_fields() -> None:
     from trcc.core.models import OverlayElementConfig, OverlayMode
     from trcc.ui.presentation.overlay_serialization import config_fields
 
-    source = (_UI_ROOT / "gui" / "uc_theme_setting.py").read_text()
+    source = (_UI_ROOT / "settings_panel" / "uc_theme_setting.py").read_text()
     sent_through = {
         node.args[0].id
         for node in ast.walk(ast.parse(source))
@@ -150,9 +150,9 @@ def test_the_gui_carries_the_whole_vocabulary_through_config_fields() -> None:
     }
     assert {c.__name__ for c in _COMMANDS} <= sent_through, sent_through
 
+    # Every mode, derived: a mode added to the enum is measured on its own.
     cells = [OverlayElementConfig(mode=mode, main_count=0, sub_count=1)
-             for mode in (OverlayMode.CUSTOM, OverlayMode.TIME, OverlayMode.DATE,
-                          OverlayMode.WEEKDAY, OverlayMode.HARDWARE)]
+             for mode in OverlayMode]
     carried: set[str] = set()
     for cell in cells:
         fields = config_fields(cell)

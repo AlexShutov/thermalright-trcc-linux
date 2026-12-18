@@ -776,7 +776,7 @@ def test_a_module_sees_each_picture_and_reads_pixels_only_when_it_asks(
         tmp_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Each sent frame reaches the watcher as that panel's picture; the
     pixels are converted only for the one it reads.  MUTATION CHECK: read
-    ``renderer.raw_argb32(surface)`` eagerly in ``App._picture_sent``."""
+    ``renderer.raw_argb32(surface)`` eagerly in ``ModuleFeeds._picture_sent``."""
     app, renderer, _ = _watching(tmp_home, monkeypatch)
     shown, read = object(), object()
     app.events.publish(FrameSent(key="shown", bytes_sent=1, surface=shown))
@@ -822,7 +822,7 @@ def test_readings_hardware_and_the_password_come_from_the_platform(
     """Each is the Platform's own answer -- a stand-in's scripted twin under
     test, so a module never reaches real hardware.  The HID transport is a
     lighting controller's: HID reports, its report id.  MUTATION CHECK:
-    drop ``hid_reports=True`` from ``App.open_hid``."""
+    drop ``hid_reports=True`` from ``ModuleResources.open_hid``."""
     platform = FakePlatform(tmp_home)
     opened: list[tuple[Any, ...]] = []
 
@@ -868,10 +868,10 @@ def test_a_module_never_opens_a_trcc_panel(tmp_home: Path, monkeypatch: pytest.M
 
 
 def test_the_readings_are_the_last_sweep_and_read_only(tmp_home: Path) -> None:
-    """MUTATION CHECK: return ``self.last_raw_readings`` itself."""
+    """MUTATION CHECK: return ``metrics_loop.raw_readings`` itself."""
     app = App(platform=FakePlatform(tmp_home), modules={})
-    app.last_raw_readings = {"cpu:temp": 41.0}
-    latest = app.latest_readings()
+    app.metrics_loop.remember({"cpu:temp": 41.0}, None)
+    latest = app.module_services.feeds.latest_readings()
     assert latest == {"cpu:temp": 41.0}
     with pytest.raises(TypeError):
         cast("dict[str, float]", latest)["cpu:temp"] = 99.0
@@ -879,7 +879,7 @@ def test_the_readings_are_the_last_sweep_and_read_only(tmp_home: Path) -> None:
 
 def test_a_module_draws_in_the_users_unit_and_language(tmp_home: Path) -> None:
     """A weather card says 72°F and "MI" when the overlays above it do.
-    MUTATION CHECK: ``App.preferences`` returning ``"C"``, or the language of
+    MUTATION CHECK: ``ModuleResources.preferences`` returning ``"C"``, or the language of
     a fresh ``AppSettings``, fails here."""
     seen: list[Preferences] = []
 
@@ -1162,6 +1162,25 @@ def test_a_locked_tile_offers_unlock(qtbot: Any, tmp_home: Path) -> None:
     assert (platform.grants.granted, _notes(view)) == ({"lamp": LAMP}, [])
 
 
+def test_hudgui_unlocks_a_locked_module(qtbot: Any, tmp_home: Path) -> None:
+    """hudgui's Modules panel on the App: the locked tile's Unlock grants its
+    devices, and the tile stops saying it is locked.  MUTATION CHECK: hand
+    ``unlock`` in ``hudgui.modules`` a Command that grants nothing."""
+    from trcc.ui.bus_bridge import BusBridge
+    from trcc.ui.hudgui.modules import modules_panel
+
+    platform = _granting(tmp_home)
+    app = App(platform=platform, modules={"lamp": _lamp(default_on=True)})
+    bridge = BusBridge(app.events)
+    view = modules_panel(app, bridge)
+    qtbot.addWidget(view)
+    qtbot.waitUntil(lambda: list(view.unlocks) == ["lamp"], timeout=3000)
+    assert _notes(view) == [NEEDS]
+    view.unlocks["lamp"].click()
+    qtbot.waitUntil(lambda: not view.unlocks, timeout=3000)
+    assert (platform.grants.granted, _notes(view)) == ({"lamp": LAMP}, [])
+
+
 def test_the_cli_unlocks(cli_runner: Any, registered: str, cli_app: App) -> None:
     """``trcc system modules unlock``: the one Command; a module that is off
     refuses."""
@@ -1184,3 +1203,80 @@ def test_the_api_unlocks(fake_platform: FakePlatform, registered: str) -> None:
         statuses = (client.post(f"/system/modules/{registered}/unlock").status_code,
                     client.post("/system/modules/no-such/unlock").status_code)
     assert statuses == (409, 404)
+
+
+# ── A module's own readings (the ``metrics`` capability, item 10 A1) ───────
+
+
+def _weather(tmp_path: Path) -> tuple[App, Any]:
+    """A real App on the mock, and a module adding Outside (°C) and Wind."""
+    from tests.mock_platform import MockPlatform
+    from trcc.adapters.render.qt import QtRenderer
+    from trcc.core.models import ModuleManifest, ModuleMetric
+    from trcc.services.modules import ModuleScope
+
+    app = App(MockPlatform([{"vid": "0402", "pid": "3922", "fbl": 100}], tmp_path),
+              renderer=QtRenderer())
+    host = ModuleScope(app.module_services, ModuleManifest(
+        key="weather", title="Weather", summary="s", capabilities=("metrics",),
+        metrics=(ModuleMetric("outside", "Outside", "°C", "The air outside"),
+                 ModuleMetric("wind", "Wind", "km/h", "Wind speed"))))
+    return app, host
+
+
+def test_a_modules_reading_reaches_every_reader(tmp_path: Path) -> None:
+    """Published once, a module's reading is in the render's readings, in
+    the user's unit when it is a °C one (its id ends ``:temp``), and in both
+    sensor lists with its explanation; with no value it is not offered;
+    switched off, it is gone.  MUTATION CHECKS: drop ``:temp`` from
+    ``ModuleMetric.sensor_id``; drop ``withdraw_metrics`` from
+    ``ModuleScope.release``."""
+    from trcc.core.commands import ListSensors, ReadSensors, SetTempUnit
+    from trcc.core.commands._helpers import _live_sensors
+
+    app, host = _weather(tmp_path)
+    try:
+        host.metrics.publish("outside", 20)
+        host.metrics.publish("wind", 15.5)
+        assert app.dispatch(SetTempUnit(unit="F")).ok
+        live = _live_sensors(app)
+        assert (live["weather:outside:temp"], live["weather:wind"]) == (68.0, 15.5)
+        listed = {e.sensor_id: e for e in app.dispatch(ListSensors()).sensors}
+        assert (listed["weather:outside:temp"].unit,
+                listed["weather:outside:temp"].explanation) == ("°C", "The air outside")
+        read = {r.sensor_id: r for r in app.dispatch(ReadSensors()).readings}
+        assert (read["weather:outside:temp"].unit,
+                read["weather:outside:temp"].explanation) == ("°F", "The air outside")
+        host.metrics.publish("wind", None)
+        assert "weather:wind" not in _live_sensors(app)
+        with pytest.raises(ValueError, match="declares no metric 'rain'"):
+            host.metrics.publish("rain", 1.0)
+        host.release()
+        assert "weather:outside:temp" not in _live_sensors(app)
+    finally:
+        app.close()
+
+
+def test_a_metric_element_draws_a_modules_reading(tmp_path: Path) -> None:
+    """The panel's own metric element shows it -- nothing new to draw with:
+    a new value is a new frame on the wire."""
+    from tests.conftest import renderable_theme
+    from trcc.core.commands import ConnectDevice, RenderAndSend
+    from trcc.core.models import OverlayElement
+
+    app, host = _weather(tmp_path)
+    try:
+        key = "0402:3922"
+        assert app.dispatch(ConnectDevice(key=key)).ok
+        app.active_themes[key] = app.themes.load(renderable_theme(tmp_path / "t", "T"))
+        app.settings.for_device(key).user_overlay_elements = [OverlayElement(
+            id="w", type="metric", metric="weather:outside:temp", x=40, y=40, size=40)]
+        frames = []
+        for value in (20.0, 35.0):
+            host.metrics.publish("outside", value)
+            app.display.invalidate(key)
+            assert app.dispatch(RenderAndSend(key=key)).ok
+            frames.append(app.renderer.encode_png(app.display.rendered_surface(key)))
+        assert frames[0] != frames[1], "the element did not follow the reading"
+    finally:
+        app.close()

@@ -1,6 +1,6 @@
 # Testers Wanted
 
-TRCC Linux supports many Thermalright devices, but I only own SCSI-based coolers (`87CD:70DB`). Most HID and LED devices have been implemented from reverse-engineering the Windows TRCC app's decompiled source — they need real hardware validation.
+TRCC Linux supports many Thermalright devices, but I own one cooler: a FROZEN WARFRAME (`0402:3922`, SCSI). Most HID and LED devices have been implemented from reverse-engineering the Windows TRCC app's decompiled source — they need real hardware validation.
 
 If you have a device listed below, testing takes about 2 minutes. Your help directly improves support for everyone on Linux.
 
@@ -23,16 +23,14 @@ These devices have been tested on real Linux hardware by contributors:
 
 | Device | USB ID | Protocol | Tested By |
 |--------|--------|----------|-----------|
-| FROZEN HORIZON PRO | `87CD:70DB` | SCSI | Developer |
-| FROZEN MAGIC PRO | `87CD:70DB` | SCSI | Developer |
-| FROZEN VISION V2 | `87CD:70DB` | SCSI | Developer |
-| LC1, LC2, LC3, LC5 | `0416:5406` | HID Type 3 | Developer |
-| FROZEN WARFRAME, WARFRAME SE | `0402:3922` | SCSI | Developer |
+| Elite Vision 360 ARGB | `0416:5406` | HID Type 3 | [AleksandroSN](https://github.com/AleksandroSN) |
+| Frozen Warframe 360 Pro | `0416:5406` | HID Type 3 | [WillVinzant](https://github.com/WillVinzant) |
+| FROZEN WARFRAME | `0402:3922` | SCSI | Developer |
 | GrandVision 360 AIO | `87AD:70DB` | Bulk | [bipobuilt](https://github.com/bipobuilt) |
 | Mjolnir Vision 360 | `87AD:70DB` | Bulk | [Pikarz](https://github.com/Pikarz) |
 | Trofeo Vision LCD | `0416:5302` | HID Type 2 | [PantherX12max](https://github.com/PantherX12max), [N8ghtz](https://github.com/N8ghtz) |
 | Assassin Spirit 120 Vision ARGB | `0416:5302` | HID Type 2 | [michael-spinelli](https://github.com/michael-spinelli) |
-| Frozen Warframe SE | `0402:3922` | SCSI | [apj202-ops](https://github.com/apj202-ops) |
+| Frozen Warframe SE | `0416:5302` | HID Type 2 | [apj202-ops](https://github.com/apj202-ops) |
 | FROZEN WARFRAME (SCSI) | `0402:3922` | SCSI | [gizbo](https://github.com/gizbo) |
 | Wonder Vision Pro 360 | `87AD:70DB` | Bulk | [Civilgrain](https://github.com/Civilgrain) |
 | HR10 2280 PRO Digital | `0416:8001` | HID LED | [Lcstyle](https://github.com/Lcstyle) |
@@ -44,12 +42,12 @@ These devices have been tested on real Linux hardware by contributors:
 | Frozen Warframe Pro | `87AD:70DB` | Bulk | [loosethoughts19-hash](https://github.com/loosethoughts19-hash) |
 | Elite Vision 360 ARGB Black | `0402:3922` | SCSI | [tensaiteki](https://github.com/tensaiteki) |
 | GrandVision 360 AIO | `87AD:70DB` | Bulk | [Reborn627](https://github.com/Reborn627) |
-| Peerless Assassin 120 Digital ARGB (LED) | `0416:8001` | HID LED | [Pewful2021](https://github.com/Pewful2021) |
+| Peerless Assassin 120 Digital ARGB (LED) | `0416:8001` | HID LED | [Pewful2021](https://github.com/Pewful2021), [lallemandgianni-boop](https://github.com/lallemandgianni-boop) |
 | Frozen Warframe 240 (HID) | `0416:5302` | HID Type 2 | [riodevelop](https://github.com/riodevelop), [wobbegongus](https://github.com/wobbegongus) |
 | HID Type 2 (generic) | `0416:5302` | HID Type 2 | [mog199](https://github.com/mog199) |
-| PA120 DIGITAL LCD | `0416:8040` | HID | [lallemandgianni-boop](https://github.com/lallemandgianni-boop) |
 | Stream Vision | `87AD:70DB` | Bulk | [Me-shok](https://github.com/Me-shok) |
 | Wonder Vision 360 UB ARGB | `87AD:70DB` | Bulk | [Alb3e3](https://github.com/Alb3e3) (Windows) |
+| Levita Vision | `87AD:70DB` | Bulk | [oranura](https://github.com/oranura) |
 | Phantom Spirit 120 Vision EVO | `87AD:70DB` | Bulk | [alan7383](https://github.com/alan7383) |
 
 ## Need Testers — Custom Overlay Masks (v8.3.8)
@@ -73,7 +71,6 @@ These use USB HID to display images on the LCD. Code is complete, but these spec
 | Device | USB ID | Protocol | Priority |
 |--------|--------|----------|----------|
 | BA120 VISION | `0416:5302` | HID Type 2 | High |
-| FROZEN WARFRAME SE (HID variant) | `0416:5302` | HID Type 2 | Medium |
 | FROZEN WARFRAME PRO | `0416:5302` | HID Type 2 | Medium |
 | ELITE VISION (HID variant) | `0416:5302` | HID Type 2 | Medium — SCSI variant confirmed by tensaiteki |
 | LC5 (HID variant) | `0416:5302` | HID Type 2 | Medium |
@@ -107,12 +104,13 @@ These use PID `0416:8001` for RGB LED ring control. The device model is auto-det
 
 ## Need Testers — Vision-series LCD Panels
 
-These are LCD panels, not LED rings: they connect as Bulk (`87AD:70DB`), SCSI (`87CD:70DB`, `0402:3922`) or LY (`0416:5408`/`5409`), and the handshake's PM and SUB bytes say which model it is (the Windows app's case 257 table). The mapping is in place (`src/trcc/core/variants.py`); GrandVision, Mjolnir Vision, Stream Vision and FROZEN VISION V2 are already in the Confirmed table above. These have not been confirmed yet:
+These are LCD panels, not LED rings: they connect as Bulk (`87AD:70DB`), SCSI (`87CD:70DB`, `0402:3922`) or LY (`0416:5408`/`5409`), and the handshake's PM and SUB bytes say which model it is (the Windows app's case 257 table). The mapping is in place (`src/trcc/core/variants.py`); GrandVision, Mjolnir Vision and Stream Vision are already in the Confirmed table above. These have not been confirmed yet:
 
 | Device | PM (SUB) | Status |
 |--------|----------|--------|
 | Mjolnir VISION PRO | 7 (2), 14 (2) | Mapped, untested |
 | FROZEN WARFRAME Ultra | 6 (1) | Mapped, untested |
+| FROZEN VISION V2 | 6 (2) | Mapped, untested |
 | RP130 VISION | 4 (2), 22 (2) | Mapped, untested |
 | LM16SE | 4 (3), 22 (3) | Mapped, untested |
 | LM22 | 1 (48); 63, 64, 100 (1) | Mapped, untested |
@@ -133,7 +131,6 @@ The following models are listed on [Thermalright's official download page](https
 | Burst Assassin 120 Vision | HID LCD or LED | Need tester |
 | Core Matrix VISION | HID LCD or LED | Need tester |
 | Core Vision | HID LCD (`0416:5302`) or Bulk/SCSI — both variant tables name it | Need tester |
-| Levita Vision | Bulk/SCSI (handshakes as PM 64, SUB 3) | Need tester |
 | Peerless Assassin 140 Digital | HID LCD or LED | Need tester |
 | Phantom Spirit 120 Digital | HID LED | Need tester |
 | Rainbow Vision | HID LCD or LED | Need tester |

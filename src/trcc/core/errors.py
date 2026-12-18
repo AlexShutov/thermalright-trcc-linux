@@ -10,6 +10,12 @@ class DeviceNotFoundError(TrccError):
     """No device matched the requested identity."""
 
 
+class NotADeviceKey(TrccError):
+    """A Command named no device -- an empty or malformed key -- where its
+    settings needed one.  ``App.dispatch`` answers it as that Command's own
+    refusal, so every UI gets a failed Result, never this exception."""
+
+
 class DeviceNotConnectedError(TrccError):
     """Operation required a connected device; none was attached."""
 
@@ -40,6 +46,19 @@ class DeviceDisconnectedError(TransportError):
     Commands that catch :class:`TransportError` will catch this too
     (it's a subclass); use ``isinstance`` to publish the more specific
     :class:`DeviceDisconnected` event for the auto-detach path.
+    """
+
+
+class UsbBackendMissing(TransportError, OSError):
+    """No libusb-1.0 under pyusb, so no USB device can be listed or opened.
+
+    pyusb says so with ``NoBackendError``, a ``ValueError``; every catch that
+    expects a scan to fail as an ``OSError`` -- ``trcc doctor``, ``trcc
+    report``, quickstart -- let that through, and the App died at its first
+    scan (measured 2026-12-02, Debian 13 without libusb).  This is both: a
+    TransportError, because the USB layer failed, and an ``OSError``, because
+    that is what a failed scan is caught as.  ``App.dispatch`` answers it as
+    the Command's own failed Result, as it does :class:`NotADeviceKey`.
     """
 
 
@@ -108,6 +127,12 @@ class ConfigError(TrccError):
 
 class ThemeError(TrccError):
     """Theme load / parse / export failed."""
+
+
+class VideoExportError(TrccError):
+    """A video could not be baked into a ``Theme.zt`` -- its message says why,
+    in words a user can act on.  In core because the ``VideoTool`` port
+    raises it and the service turns it into a result."""
 
 
 class ModuleUnavailable(TrccError):

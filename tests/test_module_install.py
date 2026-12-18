@@ -47,6 +47,7 @@ from trcc.core.errors import HttpFetchError
 from trcc.core.events import ModuleChanged, ModuleInstalled, ModuleRemoved
 from trcc.core.models import ModuleAsks, ModuleInstall
 from trcc.core.ports import HttpFetcher, ModuleDevices
+from trcc.module_catalog import ModuleCatalog
 from trcc.services.module_install import ModuleInstaller
 from trcc.services.module_trust import ModuleTrust
 from trcc.services.settings import config_path
@@ -138,6 +139,10 @@ class Shop:
         manifest.update(version=version, capabilities=list(capabilities),
                         network_hosts=list(hosts), devices=list(devices),
                         min_trcc=min_trcc)
+        # The skeleton's own reading goes with its capability: an author who
+        # drops "metrics" drops the declaration too (the two must agree).
+        if "metrics" not in capabilities:
+            manifest.pop("metrics", None)
         (self._source / "module.json").write_text(json.dumps(manifest), encoding="utf-8")
         return module_bundle.pack(self._source)
 
@@ -196,17 +201,17 @@ def shop(cli_app: App, tmp_path: Path) -> Iterator[Shop]:
     shop = Shop(tmp_path / "shop", web)
     search = list(module_folders.__path__)
     users = set(module_folders._USERS)
-    cli_app.module_installer = ModuleInstaller(
+    cli_app.catalog.installer = ModuleInstaller(
         trust=shop.trust, http=web,
         store=FolderModuleStore(cli_app.platform.paths().user_modules_dir()),
         settings=cli_app.settings, runner=cli_app.modules,
-        load_spec=cli_app._installed_spec, forget=App._forget_module,
-        built_in=App._built_in_module, publish=cli_app.events.publish,
+        load_spec=cli_app.catalog._installed_spec, forget=ModuleCatalog._forget_module,
+        built_in=ModuleCatalog._built_in_module, publish=cli_app.events.publish,
         devices=shop.devices, trcc_version="9.12.0", index_url=INDEX)
     yield shop
     if KEY in cli_app.modules:
         cli_app.modules.remove(KEY)
-    App._forget_module(KEY)
+    ModuleCatalog._forget_module(KEY)
     module_folders.__path__[:] = search
     module_folders._USERS.clear()
     module_folders._USERS.update(users)
@@ -596,7 +601,7 @@ def test_a_module_copied_in_by_hand_is_listed_and_never_run(
         cli_app: App, shop: Shop) -> None:
     """Listed, saying why -- never imported, never on (its manifest asks to
     be), claiming nothing.  MUTATION CHECK: drop the refusal in
-    ``App._not_installed`` and its core is imported and it switches on."""
+    ``ModuleCatalog._not_installed`` and its core is imported and it switches on."""
     folder = _copy_in_by_hand(cli_app, shop)
     again = _restart(cli_app)
     tile = _tile(again, KEY)
@@ -606,7 +611,7 @@ def test_a_module_copied_in_by_hand_is_listed_and_never_run(
     assert tile.problem == ("greeter was copied into TRCC's modules folder by hand, "
                             "not installed through TRCC -- TRCC does not run it")
     assert (switched.ok, switched.message) == (False, tile.problem)
-    assert again.background_owner("greeter_bg") is None
+    assert again.catalog.background_owner("greeter_bg") is None
     assert _ran(folder) == []
     assert [n for n in sys.modules if n.startswith(f"trcc.modules.{KEY}")] == []
 
@@ -631,7 +636,7 @@ def test_an_installed_module_runs_after_a_restart(cli_app: App, shop: Shop) -> N
     as installed, with its version and its reviewed author, and on."""
     shop.list("1")
     assert _install(cli_app).ok
-    App._forget_module(KEY)
+    ModuleCatalog._forget_module(KEY)
     tile = _tile(_restart(cli_app), KEY)
     assert (tile.origin, tile.allowed, tile.enabled, tile.version, tile.author,
             tile.problem) == ("installed", True, True, "1", AUTHOR, "")
@@ -668,8 +673,8 @@ def test_the_cli_asks_the_app_for_an_installed_modules_command(
     ``_AsksTheApp.get_command`` and it is "No such command"."""
     from trcc.ui.cli.main import app
 
-    shop.list("1")
-    assert _install(cli_app).ok
+    shop.list("1", capabilities=SKELETON_ASKS)     # its greeting publishes a reading
+    assert _install(cli_app, SKELETON_ASKS).ok
     ran = cli_runner.invoke(app, ["greeter", "Ada"])
     assert (ran.exit_code, ran.output) == (0, "Greeter, Ada!\n")
 
@@ -695,8 +700,8 @@ def test_the_api_serves_what_the_app_runs_and_nothing_copied_in(
     module routes from every folder and the copy's API part is imported."""
     from trcc.ui.api.main import build_app
 
-    shop.list("1")
-    assert _install(cli_app).ok
+    shop.list("1", capabilities=SKELETON_ASKS)     # its greeting publishes a reading
+    assert _install(cli_app, SKELETON_ASKS).ok
     copied = _copy_in_by_hand(cli_app, shop, key="copied")
     cli_app.modules.add(_restart(cli_app).modules._specs["copied"])
     with loopback_client(build_app(trcc=cli_app)) as client:
@@ -887,6 +892,11 @@ def test_the_gui_page_installs_updates_and_removes(
 # ── developer mode: a folder, installed unsigned ─────────────────────────
 
 
+#: What the skeleton itself asks for: its greeting publishes its own reading,
+#: so a test that greets lists the greeter with both.
+SKELETON_ASKS = ("events", "metrics")
+
+
 def _folder(shop: Shop, version: str = "1", capabilities: tuple[str, ...] = ("events",),
             devices: tuple[str, ...] = ()) -> Path:
     """The greeter's source folder, its module.json at *version*, asking for
@@ -947,7 +957,7 @@ def test_a_folder_installs_unsigned_and_off_and_stays_off_after_a_restart(
         True, "", "", ModuleAsks(("events",)))
     tile = _tile(cli_app, KEY)
     assert (tile.origin, tile.allowed, tile.enabled) == ("unsigned", True, False)
-    App._forget_module(KEY)
+    ModuleCatalog._forget_module(KEY)
     again = _restart(cli_app)
     tile = _tile(again, KEY)
     assert (tile.origin, tile.enabled) == ("unsigned", False)
@@ -1043,7 +1053,7 @@ def test_every_start_warns_which_unsigned_modules_are_on(
     cli_app.dispatch(SetDeveloperMode(on=True))
     assert _install_folder(cli_app, _folder(shop)).ok
     assert cli_app.dispatch(SetModuleEnabled(key=KEY, enabled=True)).ok
-    App._forget_module(KEY)
+    ModuleCatalog._forget_module(KEY)
     with caplog.at_level("WARNING", logger="trcc.app"):
         _restart(cli_app)
     assert ("unsigned modules ON (installed from a folder in developer mode, "
@@ -1118,3 +1128,37 @@ def test_the_cli_switches_developer_mode_and_installs_a_folder(
     at = lines.index("  [off] greeter          Greeter -- Says hello.")
     assert lines[at + 1] == ("        Version 1 · by Ada Author · Unsigned -- never "
                              "reviewed")
+
+
+def test_hudgui_gets_a_module_from_the_index_and_lists_it(
+        cli_app: App, shop: Shop, qtbot: Any) -> None:
+    """hudgui's Modules panel, end to end on the App: Get modules reads the
+    signed index, Install puts the module on (after the permission screen),
+    and Back lists it with its switch.  MUTATION CHECK: hand ``_install`` in
+    ``hudgui.modules`` a Command that installs nothing."""
+    from PySide6.QtWidgets import QPushButton
+
+    from trcc.ui.bus_bridge import BusBridge
+    from trcc.ui.hudgui.modules import modules_panel
+
+    shop.list("1")
+    bridge = BusBridge(cli_app.events)
+    view = modules_panel(cli_app, bridge)
+    qtbot.addWidget(view)
+    asked: list[str] = []
+    view.ask = lambda question, details, confirm: asked.append(confirm) or True
+    qtbot.waitUntil(lambda: view.findChild(QPushButton, "modulesGet") is not None,
+                    timeout=3000)
+    button = view.findChild(QPushButton, "modulesGet")
+    assert button is not None
+    button.click()
+    qtbot.waitUntil(lambda: KEY in view.actions, timeout=3000)
+    view.actions[KEY].click()
+    qtbot.waitUntil(lambda: KEY in view.actions and view.actions[KEY].text() == "Installed",
+                    timeout=5000)
+    assert asked == ["Install"]
+    assert cli_app.settings.module_install(KEY) is not None
+    button = view.findChild(QPushButton, "modulesBack")
+    assert button is not None
+    button.click()
+    qtbot.waitUntil(lambda: KEY in view.switches, timeout=3000)

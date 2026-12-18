@@ -52,6 +52,7 @@ def _commands(key: str, tmp: Path) -> list[Command[Any]]:
         C.AddOverlayElement(key=key, element_id="e1"),
         C.UpdateOverlayElement(key=key, element_id="e1", x=5),
         C.DeleteOverlayElement(key=key, element_id="e1"),
+        C.PlaceModule(key=key, module="viz"),
         C.SetOverlayConfig(key=key),
         C.ApplyMask(key=key, path=tmp / "mask"),
         C.UploadCustomMask(key=key, source=img),
@@ -69,6 +70,9 @@ def _commands(key: str, tmp: Path) -> list[Command[Any]]:
         C.ExportCurrentTheme(key=key, archive_path=tmp / "out.tr"),
         PlayVisual(key=key, visual="trcc-pipes"),
         C.ClearModuleSource(key=key, module="visualizer"),
+        C.SetInset(key=key, module="visualizer"),
+        C.ShowBackground(key=key, shown=True),
+        C.ClearInset(key=key),
         SetVisualSettings(key=key, settings={"fire": 1.0}),
     ]
 
@@ -96,7 +100,7 @@ def app(tmp_path: Path) -> App:
                             {"vid": "0402", "pid": "3922", "fbl": 100}],
                            tmp_path / "root"))
     for vid, pid in ((0x0416, 0x8001), (0x0402, 0x3922)):
-        app.attach(vid, pid)
+        app.connections.attach(vid, pid)
     return app
 
 

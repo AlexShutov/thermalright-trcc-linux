@@ -14,11 +14,15 @@ from ...core.models import (
     DEFAULT_REFRESH_INTERVAL_S,
     MAX_REFRESH_INTERVAL_S,
     MIN_REFRESH_INTERVAL_S,
+    MODULE_KEY,
+    MODULE_REF,
     OVERLAY_DEFAULT_CLOCK_SOURCE,
     OVERLAY_DEFAULT_COLOR,
     OVERLAY_DEFAULT_FORMAT,
     OVERLAY_DEFAULT_SIZE,
     FitMode,
+    InsetCorner,
+    InsetSize,
 )
 from ...core.results import ConnectionIssuesResult, ConnectResult
 
@@ -286,10 +290,6 @@ class SeekVideoRequest(BaseModel):
     frame: int = Field(..., ge=0)
 
 
-class LoopVideoRequest(BaseModel):
-    loop: bool
-
-
 class MaskUploadRequest(BaseModel):
     """Server-side mask path — same shape as theme import requests."""
     source: str
@@ -317,10 +317,13 @@ class OverlayElementSchema(BaseModel):
     format: str = OVERLAY_DEFAULT_FORMAT
     show_unit: bool = True
     source: str = OVERLAY_DEFAULT_CLOCK_SOURCE
+    ref: str = Field("", pattern=f"^({MODULE_REF.pattern})?$")
+    width: int = Field(0, ge=0)
+    height: int = Field(0, ge=0)
 
 
 class OverlayElementAddRequest(BaseModel):
-    type: str = Field(..., pattern="^(text|metric|clock)$")
+    type: str = Field(..., pattern="^(text|metric|clock|module)$")
     x: int = 0
     y: int = 0
     color: str = OVERLAY_DEFAULT_COLOR
@@ -334,6 +337,9 @@ class OverlayElementAddRequest(BaseModel):
     format: str = OVERLAY_DEFAULT_FORMAT
     show_unit: bool = True
     source: str = OVERLAY_DEFAULT_CLOCK_SOURCE
+    ref: str = Field("", pattern=f"^({MODULE_REF.pattern})?$")
+    width: int = Field(0, ge=0)
+    height: int = Field(0, ge=0)
     element_id: str = ""
 
 
@@ -351,6 +357,9 @@ class OverlayElementUpdateRequest(BaseModel):
     format: str | None = None
     show_unit: bool | None = None
     source: str | None = None
+    ref: str | None = Field(None, pattern=f"^{MODULE_REF.pattern}$")
+    width: int | None = Field(None, ge=0)
+    height: int | None = Field(None, ge=0)
 
 
 class OverlayConfigRequest(BaseModel):
@@ -441,6 +450,26 @@ class FitModeRequest(BaseModel):
     mode: str = Field(..., pattern="^(width|height|stretch)$")
 
 
+class PlaceModuleRequest(BaseModel):
+    """What a module draws on the panel now, in a rectangle of its layout
+    (``PlaceModule``)."""
+    module: str = Field("", pattern=f"^({MODULE_KEY.pattern})?$")
+    x: int = 0
+    y: int = 0
+    width: int = Field(0, ge=0)
+    height: int = Field(0, ge=0)
+
+
+class InsetRequest(BaseModel):
+    """A module's picture in a box over the theme (``SetInset``)."""
+    module: str = Field(..., pattern=f"^{MODULE_KEY.pattern}$")
+    corner: str = Field(InsetCorner.BOTTOM_RIGHT.value,
+                        pattern="^(" + "|".join(c.value for c in InsetCorner) + ")$")
+    size: str = Field(InsetSize.MEDIUM.value,
+                      pattern="^(" + "|".join(z.value for z in InsetSize) + ")$")
+    over_metrics: bool = False
+
+
 class OverlayRequest(BaseModel):
     enabled: bool
 
@@ -502,6 +531,11 @@ class CreateThemeResponse(ResultBase):
     key: str = ""
     animated: bool = False
     resolution: str = ""
+    #: The theme it was saved as; "" when it was only shown.  Its path is
+    #: server-side and stays off the wire, as for ``ThemeResponse``.
+    theme_name: str = ""
+    #: The save was refused only because a theme of that name exists (409).
+    target_exists: bool = False
 
 
 class AutostartRequest(BaseModel):
@@ -597,7 +631,7 @@ class VideoStatusResponse(ResultBase):
     ``playing`` is False when there is no active playback for the
     device; the other fields are zero / empty in that case.  Read-only —
     state-changing routes are :class:`PlayVideo` / :class:`StopVideo` /
-    :class:`PauseVideo` / :class:`SeekVideo` / :class:`LoopVideo`.
+    :class:`PauseVideo` / :class:`SeekVideo`.  A video always loops.
     """
     key: str = ""
     playing: bool = False
@@ -605,7 +639,6 @@ class VideoStatusResponse(ResultBase):
     cursor: int = 0
     frame_count: int = 0
     fps: int = 0
-    loop: bool = False
 
 
 class BootAnimationRequest(BaseModel):

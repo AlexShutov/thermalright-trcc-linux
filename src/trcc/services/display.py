@@ -20,38 +20,32 @@ Device.send.  Order mirrors the C# ground truth
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from ..core.geometry import (
+    FitRect,
     content_is_portrait,
-    fit_rect_for_mode,
+    element_rect,
+    inset_rect,
     oriented_canvas,
     plan_orientation,
 )
 from ..core.logs import per_frame
 from ..core.models import (
-    BYTES_PER_PIXEL_RGBA,
     MEDIA,
     RENDER_CACHE_MAX_BYTES,
     SPLIT_OVERLAY_MAP,
     DeviceSettings,
-    FitMode,
     MediaKind,
     ProductInfo,
     RawFrame,
     RenderContent,
     Theme,
 )
-from ..core.ports import (
-    CaptureNotReady,
-    ContentStore,
-    FrameSource,
-    Paths,
-    Renderer,
-)
+from ..core.ports import CaptureFailed, CaptureNotReady, ContentStore, Paths, Renderer
 from ..core.protocol import (
     DEFAULT_PROFILE,
     DeviceProfile,
@@ -61,6 +55,20 @@ from ..core.protocol import (
 from ._clock import compute_clock
 from .background import Background, BackgroundSlot
 from .bg_cache import BgMaskCache
+from .layers import (
+    BackgroundLayer,
+    Inset,
+    Layer,
+    LivePicture,
+    Mask,
+    Overlay,
+    Picture,
+    SolidColor,
+    Spectrum,
+    Split,
+    StillImage,
+    draw_all,
+)
 from .media import MediaService
 from .overlay import OverlayService, overlay_source, resolve_overlay_elements
 from .settings import Settings
@@ -88,7 +96,7 @@ _NO_BACKGROUND = RenderContent(None, None)
 
 def _is_widescreen_split(visual_size: tuple[int, int]) -> bool:
     """True when ``visual_size`` is a widescreen panel that supports
-    the Dynamic Island split overlay.  Gates ``_composite_split_overlay``
+    the Dynamic Island split overlay.  Gates ``_split_layer``
     so non-widescreen devices skip the load+composite entirely.
 
     Per-frame logger: it ran only while ``split_mode`` was non-zero until the
@@ -339,21 +347,21 @@ class DisplayService:
         # final wire bytes matches the last tick, return the cached
         # bytes directly.  Lifts the legacy ``OverlayService.would_change``
         # optimisation (skip on no-op tick) up to the byte level.
-        # A module OVERLAY layer is deliberately NOT part of this key: a
-        # ``FrameSource`` carries no version, so its picture can change
-        # between ticks with no key change.  When one is active we always
-        # rebuild the tail (bg/overlay caches still hit), never serve stale
-        # wire bytes.
-        module_overlay = self._media.overlay(info.key)
+        # A boxed live picture is new every frame, so its key (itself) keeps
+        # this cache from handing back the last frame; with none, () -- the
+        # key is what it always was.
+        insets = self._inset(info.key, s, visual_size)
+        placed = self._module_element(info.key, s, theme, visual_size)
+        overlays = self._module_overlay(info.key, visual_size)
         frame_key = (
             bg_key, overlay_key,
             s.brightness, s.orientation, s.split_mode,
             resolved_profile.rotate,
             id(resolved_profile),
+            tuple(layer.key() for layer in (*placed, *insets, *overlays)),
         )
         if (
-            module_overlay is None
-            and scene is not None
+            scene is not None
             and scene.frame_key == frame_key
             and scene.frame_bytes is not None
         ):
@@ -366,28 +374,14 @@ class DisplayService:
             scene, bg_key, overlay_key,
         )
 
-        # Compose: bg+mask below, overlay on top
-        surface = self._r.composite(bg_surface, overlay_surface, position=(0, 0))
-
-        # Module OVERLAY layer drawn ON TOP of the theme: the theme's
-        # background keeps playing beneath, and this module's picture is
-        # composited above the theme's mask + metrics.  Placed here, before
-        # split-overlay / brightness / wire-rotation, so the whole frame is
-        # treated as ONE picture (brightness dims it, rotation turns it).
-        # A module draws the panel overlay instead of the background via the
-        # ``overlay`` capability (``host.overlay.show``).
-        if module_overlay is not None:
-            surface = self._composite_module_overlay(
-                surface, module_overlay, info)
-
-        # Split-mode overlay (Dynamic Island) — 1600x720 widescreen only.
-        # Picks an asset by (split_mode, rotation, SUB byte), as the C# does.
-        # No-op when split_mode==0 or the LCD isn't widescreen.
-        if s.split_mode and _is_widescreen_split(visual_size):
-            surface = self._composite_split_overlay(
-                info, s.split_mode, s.orientation,
-                profile.sub if profile is not None else 0, surface,
-            )
+        # Compose: bg+mask (cached) below, the overlay on top, then the split
+        # overlay (Dynamic Island) -- 1600x720 widescreen only, an asset picked
+        # by (split_mode, rotation, SUB byte) as the C# does.  ``composite``
+        # copies its base, so the cached bg+mask is never drawn into.
+        layers = self._layers_over_background(
+            info, s, overlay_key, overlay_surface, visual_size, profile, insets,
+            placed, overlays)
+        surface = draw_all(bg_surface, layers, self._r)
 
         # Brightness dim (before rotation — matches C# order)
         if s.brightness != 100:
@@ -472,23 +466,6 @@ class DisplayService:
         )
         return encoded
 
-    def invalidate_frame_cache(self, key: str) -> None:
-        """Drop the final (bg+overlay+module-overlay composite) bytes for
-        *key*, so the next ``build_frame`` rebuilds and encodes the tail.
-
-        Needed when a module OVERLAY starts or stops: the overlay is not part
-        of ``frame_key`` (a ``FrameSource`` carries no version), so a static
-        theme's next tick would otherwise serve the cached frame that still has
-        (or no longer has) the overlay in it.  Keeps the bg/overlay layer caches
-        intact -- only the encoded wire bytes are dropped.
-        """
-        scene = self._scenes.get(key)
-        if scene is None:
-            return
-        frame_log.debug("invalidate_frame_cache: key=%s", key)
-        self._scenes[key] = replace(
-            scene, frame_key=None, frame_bytes=None)
-
     def build_preview_surface(
         self,
         info: ProductInfo,
@@ -497,13 +474,20 @@ class DisplayService:
         *,
         profile: DeviceProfile | None = None,
     ) -> Any:
-        """Same pipeline as ``build_frame`` but returns the surface pre-encode.
+        """The panel's picture as composed, before the wire: the same layers as
+        ``build_frame`` -- background + mask, overlay, the Dynamic Island on
+        1600x720 -- and its brightness, as a renderer surface with no encode.
 
-        Used by the GUI preview panel — gives callers a renderable
-        Renderer surface (QImage for QtRenderer) without paying for the
-        RGB565/JPEG encode step.  Honors user orientation + brightness
-        + device-side rotation so what the preview shows matches what
-        the device would receive byte-for-byte.
+        What the C# hands its encoder (``UCScreenImage.SetUCState`` ->
+        ``GenerateImage``, the island drawn in) and saves as ``Theme.png``
+        (``FormCZTV.ImageToJpg`` / ``ImageTo565``): SaveTheme's thumbnail, and
+        ``BuildPreview`` before the panel was sent a frame.  It drew no island
+        until 2026-11-05, so a saved 1600x720 theme's tile lacked it.
+
+        NOT the wire bytes: the display angle sizes the canvas but does not
+        turn the picture, and the panel's mount rotation and the encode are
+        the wire's (``build_frame``).  Only a landscape theme at a portrait
+        angle comes back turned, as the glass shows it.
         """
         frame_log.debug("build_preview_surface: key=%s theme=%s",
                   info.key, theme.name)
@@ -536,11 +520,9 @@ class DisplayService:
             background=bg_surface,
         )
 
-        surface = self._r.composite(bg_surface, overlay_surface, position=(0, 0))
-        module_overlay = self._media.overlay(info.key)
-        if module_overlay is not None:
-            surface = self._composite_module_overlay(
-                surface, module_overlay, info)
+        surface = draw_all(bg_surface, self._layers_over_background(
+            info, s, overlay_key, overlay_surface, visual_size, profile,
+            overlays=self._module_overlay(info.key, visual_size)), self._r)
         if s.brightness != 100:
             surface = self._r.apply_brightness(surface, s.brightness)
         if post_rotate:
@@ -684,9 +666,7 @@ class DisplayService:
         # The ORIENTED canvas, not the native one — the canvas and the wire
         # angle are one pair (see ``_orient_for_wire``).
         target_w, target_h = oriented_canvas(resolved, s.orientation)
-        # Surface is opaque RGB; alpha not needed for solid fill.
-        surface = self._r.create_surface(
-            target_w, target_h, color=(*color, 255))
+        surface = SolidColor(color).canvas((target_w, target_h), self._r)
         # SendColor holds the panel like an image push, so the preview is this
         # colour — without it /preview showed the dropped theme's last frame.
         self._remember_preview(info.key, surface)
@@ -739,18 +719,14 @@ class DisplayService:
         s = self._settings.for_device(info.key)
         target_w, target_h = oriented_canvas(resolved, s.orientation)
 
-        surface = self._r.from_raw_rgb24(frame)
-        if (
-            self._r.surface_size(surface) != (target_w, target_h)
-        ):
-            surface = self._r.resize(surface, target_w, target_h)
-
+        layers: list[Layer] = []
         if theme is not None:
-            surface = self._composite_mask(info, s, theme, surface)
-            surface = self._r.composite(
-                surface,
-                self._scene_overlay(info, theme, (target_w, target_h), sensors),
-                position=(0, 0))
+            layers += [self._mask_layer(info, s, theme),
+                       self._scene_overlay(info, theme, (target_w, target_h),
+                                           sensors)]
+        # The island over the cast as over any picture; it was left out, so a
+        # 1600x720 panel lost it whenever a cast, a stream or a module drew.
+        layers += self._island(info, s, (target_w, target_h), resolved)
 
         # Audio spectrum LAST, over everything, because it is a live meter
         # rather than part of the picture — the same order the gui's tick drew
@@ -759,7 +735,9 @@ class DisplayService:
         if len(spectrum):
             frame_log.debug("build_screencast_frame: %d spectrum bands",
                             len(spectrum))
-            surface = self._r.draw_spectrum(surface, spectrum)
+            layers.append(Spectrum(tuple(spectrum)))
+        surface = draw_all(LivePicture(frame).canvas((target_w, target_h), self._r),
+                           layers, self._r)
 
         # PREVIEW = the composite, captured BEFORE the wire rotation, which is
         # the same point and the same rule ``build_frame`` uses: the display
@@ -777,50 +755,6 @@ class DisplayService:
         surface = self._apply_post_processing(surface, s, resolved, info.key)
         surface = self._orient_for_wire(surface, s, resolved, info)
         return self._encode_for_wire(surface, resolved)
-
-    def _composite_module_overlay(
-        self,
-        surface: Any,
-        source: FrameSource,
-        info: ProductInfo,
-    ) -> Any:
-        """Composite *source*'s newest picture ON TOP of *surface* (same size).
-
-        The module's ``overlay`` layer sits above the theme (bg + mask +
-        metrics), so the theme's video keeps playing beneath.  A passing gap
-        (``CaptureNotReady``) leaves the frame as it was -- the overlay simply
-        isn't repainted this tick -- and a source that has failed for good
-        (``OSError``) is closed so it stops failing.
-        """
-        try:
-            frame = source.latest()
-        except CaptureNotReady:
-            frame_log.debug("module overlay %s: capture not ready", info.key)
-            return surface
-        except OSError as failed:
-            log.warning("module overlay %s: %s failed, closing: %s",
-                        info.key, source.name or type(source).__name__, failed)
-            self._media.close_overlay(info.key)
-            return surface
-        frame_log.debug("module overlay %s: compositing %s", info.key,
-                        source.name)
-        pic = self._overlay_surface(frame)
-        if self._r.surface_size(pic) != self._r.surface_size(surface):
-            pic = self._r.resize(pic, *self._r.surface_size(surface))
-        return self._r.composite(surface, pic, position=(0, 0))
-
-    def _overlay_surface(self, frame: RawFrame) -> Any:
-        """A render surface for *frame* -- RGBA when the picture carries an
-        alpha channel (``w*h*4`` byte, a module overlay over a theme), else
-        opaque RGB24."""
-        is_rgba = (
-            frame.width
-            and frame.height
-            and len(frame.data) == frame.width * frame.height * BYTES_PER_PIXEL_RGBA
-        )
-        if is_rgba:
-            return self._r.from_raw_rgba(frame)
-        return self._r.from_raw_rgb24(frame)
 
     def build_game_frame(
         self,
@@ -844,11 +778,12 @@ class DisplayService:
         resolved = self._resolve_profile(info, profile)
         s = self._settings.for_device(info.key)
         size = oriented_canvas(resolved, s.orientation)
-        surface = self._r.create_surface(*size, color=(0, 0, 0, 255))
-        if theme is not None:
-            surface = self._r.composite(
-                surface, self._scene_overlay(info, theme, size, sensors),
-                position=(0, 0))
+        # The C# turns the background and mask off and its canvas starts
+        # black (UCScreenImage.cs:903): black, and the overlay alone.
+        surface = draw_all(
+            SolidColor((0, 0, 0)).canvas(size, self._r),
+            [self._scene_overlay(info, theme, size, sensors)] if theme is not None
+            else [], self._r)
         self._remember_preview(info.key, surface)
         surface = self._apply_post_processing(surface, s, resolved, info.key)
         surface = self._orient_for_wire(surface, s, resolved, info)
@@ -860,7 +795,7 @@ class DisplayService:
         theme: Theme,
         size: tuple[int, int],
         sensors: dict[str, float] | None,
-    ) -> Any:
+    ) -> Overlay:
         """The theme's text, metric and clock layer at *size*, kept in the
         device's scene so a frame source that sends many times between two
         sensor readings draws it once.
@@ -883,7 +818,7 @@ class DisplayService:
                         overlay_key=overlay_key) if scene is not None
                 else SceneCache(overlay_surface=overlay,
                                 overlay_key=overlay_key))
-        return overlay
+        return Overlay(overlay_key, overlay)
 
     def _sink(self, topic: tuple[str, str], value: object) -> logging.Logger:
         """The plain logger when *value* changed since last said, else the
@@ -927,7 +862,7 @@ class DisplayService:
         Used by :class:`SendImage` Command + ``trcc display send-image``
         CLI to push a one-off image without staging a theme (no
         ``user_content_dir/single-image/`` directory created; no
-        ``DeviceSettings.background_path`` mutation).  Honors per-device
+        background choice written).  Honors per-device
         brightness + orientation + device-side rotation so the displayed
         image matches the rest of the LCD's state.
 
@@ -940,9 +875,8 @@ class DisplayService:
         # The ORIENTED canvas, not the native one — see ``_orient_for_wire``.
         target_w, target_h = oriented_canvas(resolved, s0.orientation)
 
-        surface = self._r.open_image(path)
-        if self._r.surface_size(surface) != (target_w, target_h):
-            surface = self._r.resize(surface, target_w, target_h)
+        surface = StillImage(path, self._r.open_image(path)).canvas(
+            (target_w, target_h), self._r)
         # The pushed image IS the panel now (SendImage drops the active theme),
         # so the preview is this surface — parked where the screencast frame
         # parks its own, before the wire-only brightness and rotation.
@@ -1180,106 +1114,61 @@ class DisplayService:
             background.
         """
         s = self._settings.for_device(info.key)
-        mode = s.background_mode
         frame_log.debug(
             "_build_bg_mask: key=%s mode=%s mask_visible=%s mask_path=%s "
             "fit=%s playback=%s",
-            info.key, mode, s.mask_visible, s.mask_path,
+            info.key, s.background_mode, s.mask_visible, s.mask_path,
             getattr(s.fit_mode, "value", s.fit_mode),
             (self._media.playback(info.key) is not None),
         )
+        background = self._background_layer(info, theme, s, visual_size)
+        canvas = (background.canvas(visual_size, self._r) if background is not None
+                  else self._r.create_surface(*visual_size, color=(0, 0, 0, 255)))
+        return self._mask_layer(info, s, theme).draw(canvas, self._r)
 
-        # Initial canvas — 'color' mode fills with the user's chosen
-        # colour; 'theme' / 'transparent' start solid black.  RGB565
-        # has no alpha on the wire so the alpha channel is moot
-        # post-encode, but we keep 255 to avoid renderer quirks where
-        # alpha=0 composite-blends to white (per
-        # render-dc-divergence-audit).
-        if mode == "color":
-            r, g, b = s.overlay_background
-            canvas = self._r.create_surface(
-                *visual_size, color=(r, g, b, 255),
-            )
-            log.debug(
-                "build_bg_mask %s: mode=color fill=%s — skipping theme bg",
-                info.key, s.overlay_background,
-            )
-        else:
-            canvas = self._r.create_surface(
-                *visual_size, color=(0, 0, 0, 255),
-            )
-
-        # Paint the fitted theme background only in 'theme' mode.
-        # 'color' has already painted; 'transparent' is intentionally
-        # left at solid black so the overlay draws on a clean canvas.
-        if mode == "theme":
-            # The slot answers first.  On a match nothing is resolved and no
-            # file is re-opened; on a miss -- a new theme, a new override, the
-            # next video frame -- the theme source resolves itself and pushes,
-            # which is what makes ``_resolve_background`` a producer rather
-            # than something the renderer asks every tick.
-            token = self._background_token(info, theme)
-            held = self._backgrounds.current(info.key, token)
-            if held is None:
-                resolved = self._resolve_background(info, theme, visual_size)
-                held = Background(resolved.background,
-                                  resolved.background_is_user)
-                self._backgrounds.push(info.key, token, held)
-            content = RenderContent(held.surface, None,
-                                    background_is_user=held.is_user_content)
-            if content.background is not None:
-                src_w, src_h = self._r.surface_size(content.background)
-                dst_w, dst_h = visual_size
-                if content.background_is_user:
-                    # User upload — native resolution; honor the user's chosen
-                    # fit_mode (scale/letterbox as selected).
-                    fit_w, fit_h, off_x, off_y = _fit(
-                        s.fit_mode, src_w, src_h, dst_w, dst_h,
+    def _background_layer(
+        self, info: ProductInfo, theme: Theme, s: DeviceSettings,
+        visual_size: tuple[int, int],
+    ) -> BackgroundLayer | None:
+        """The panel's background as a layer -- the ONE reading of
+        ``background_mode``: a solid colour, the picture (``theme``), or none
+        (``transparent``: the canvas stays black and the overlay draws on
+        top -- the screencast path's mode)."""
+        match s.background_mode:
+            case "color":
+                frame_log.debug("_background_layer %s: colour %s", info.key,
+                                s.overlay_background)
+                r, g, b = s.overlay_background
+                return SolidColor((r, g, b))
+            case "theme":
+                token = self._background_token(info, theme)
+                held = self._backgrounds.current(info.key, token)
+                if held is None:
+                    resolved = self._resolve_background(info, theme, visual_size)
+                    held = Background(resolved.background,
+                                      resolved.background_is_user)
+                    self._backgrounds.push(info.key, token, held)
+                if held.surface is None:
+                    log.warning(
+                        "build_bg_mask %s: no background source resolved for "
+                        "theme %r — canvas stays solid black",
+                        info.key, theme.name,
                     )
-                    log.debug(
-                        "build_bg_mask %s: user background %dx%d → fit %s → "
-                        "%dx%d at (%d, %d)",
-                        info.key, src_w, src_h,
-                        s.fit_mode.value if hasattr(s.fit_mode, "value")
-                        else s.fit_mode,
-                        fit_w, fit_h, off_x, off_y,
-                    )
-                    fitted = self._r.resize(content.background, fit_w, fit_h)
-                    canvas = self._r.composite(
-                        canvas, fitted, position=(off_x, off_y),
-                    )
-                else:
-                    # Program/cloud content — the C# native-or-black width test,
-                    # shared with Renderer.build_frame (increment 2c): native at
-                    # (0,0) when it fits the canvas width, else solid black.
-                    # bg_fit logs the native/black branch (incl. the drop warn).
-                    canvas = self._r.bg_fit(canvas, content)
-            else:
-                log.warning(
-                    "build_bg_mask %s: no background source resolved for theme %r — "
-                    "canvas stays solid black",
-                    info.key, theme.name,
-                )
-        elif mode == "transparent":
-            log.debug(
-                "build_bg_mask %s: mode=transparent — skipping theme bg "
-                "(canvas stays solid black; overlay draws on top)",
-                info.key,
-            )
+                return Picture(token, held.surface, held.is_user_content,
+                               s.fit_mode)
+            case _:
+                frame_log.debug("_background_layer %s: %s -- no background, "
+                                "the canvas stays black", info.key,
+                                s.background_mode)
+                return None
 
-        # Mask layer: per-device override (ApplyMask Command) takes
-        # precedence over the theme's bundled mask; mask_visible=False
-        # skips the layer entirely. Position defaults to (0, 0).
-        return self._composite_mask(info, s, theme, canvas)
-
-    def _composite_mask(
+    def _mask_layer(
         self,
         info: ProductInfo,
         s: DeviceSettings,
         theme: Theme,
-        canvas: Any,
-    ) -> Any:
-        """Lay the mask over *canvas*, or return it untouched.
+    ) -> Mask:
+        """The mask layer -- which draws nothing when there is no mask.
 
         Extracted so the SCREENCAST path composites the identical layer: the
         C# has exactly ONE mask draw per compose half and both are gated the
@@ -1293,29 +1182,18 @@ class DisplayService:
         entirely.  Position defaults to (0, 0).
         """
         mask_source = self._resolve_mask_source(s, theme)
-        if mask_source is not None:
-            mask = self._mask_surface(info.key, mask_source)
-            mw, mh = self._r.surface_size(mask)
-            position = s.mask_position or (0, 0)
-            frame_log.debug(
-                "composite_mask %s: mask %s (%dx%d) at top-left (%d, %d) "
-                "[visible=%s]",
-                info.key, mask_source, mw, mh, position[0], position[1],
-                s.mask_visible,
-            )
-            return self._r.composite(canvas, mask, position=position)
-        # NB: no ``self._themes.mask_path(theme)`` here.  Arguments are
-        # evaluated eagerly, so naming it in a DEBUG call did real
-        # filesystem work on EVERY frame to build a string that is
-        # usually discarded — and when mask_visible is False it did the
-        # very lookup ``_resolve_mask_source`` had just decided to skip.
-        # It adds nothing either: reaching this branch with a visible
-        # mask means the theme mask resolved to None. (#264)
-        frame_log.debug(
-            "composite_mask %s: no mask composited (visible=%s, override=%r)",
-            info.key, s.mask_visible, s.mask_path,
+        # NB: no ``self._themes.mask_path(theme)`` in a log here.  Arguments
+        # are evaluated eagerly, so naming it in a DEBUG call did real
+        # filesystem work on EVERY frame to build a string that is usually
+        # discarded -- and when mask_visible is False it did the very lookup
+        # ``_resolve_mask_source`` had just decided to skip. (#264)
+        frame_log.debug("composite_mask %s: %s [visible=%s, override=%r]",
+                        info.key, mask_source, s.mask_visible, s.mask_path)
+        return Mask(
+            mask_source, s.mask_position or (0, 0),
+            self._mask_surface(info.key, mask_source)
+            if mask_source is not None else None,
         )
-        return canvas
 
     def _mask_surface(self, key: str, source: Path) -> Any:
         """*source* decoded, kept for *key* until it names another file or
@@ -1378,8 +1256,8 @@ class DisplayService:
         to the theme's bundled background image or video.
 
         **The origin rides with the surface.**  Every branch below reaches a
-        DIFFERENT tree — a playback decoded at native, a ``background_path``
-        override, a reference theme's library asset resolved user-root-first,
+        DIFFERENT tree — a playback decoded at native, a picture the user
+        chose, a reference theme's library asset resolved user-root-first,
         the theme's own ``00.png`` — and only the branch that resolved it
         knows which.  The caller used to ask the active THEME's directory
         instead, which answers for none of the first three: a user upload
@@ -1417,12 +1295,12 @@ class DisplayService:
                 background_is_user=playback.is_user_content,
             )
 
-        # Cloud-background override (DeviceSettings.background_path) —
-        # takes precedence over the active theme's own bg.  Set by
-        # LoadCloudTheme; cleared by LoadTheme on local-theme select.
+        # A picture or video the user chose (``DeviceSettings.background``)
+        # takes precedence over the active theme's own bg.  Chosen by
+        # SetBackground / PlayVideo / LoadCloudTheme; a picked theme ends it.
         s = self._settings.for_device(info.key)
-        if s.background_path:
-            override = Path(s.background_path)
+        if (chosen := s.chosen_file) is not None:
+            override = Path(chosen)
             if override.exists():
                 log.debug(
                     "resolve_background %s: cloud background override → %s",
@@ -1572,8 +1450,8 @@ class DisplayService:
 
         The one derivation of background IDENTITY.  It answers the same
         question ``_resolve_background`` answers with pixels, in the same
-        precedence -- playback, then the ``background_path`` override, then
-        the theme -- and both the slot and the bg+mask cache key are built
+        precedence -- playback, then the file the user chose, then the
+        theme -- and both the slot and the bg+mask cache key are built
         from it, so identity is stated once.
 
         It used to be stated twice.  ``_bg_mask_key`` carried its own copy of
@@ -1593,10 +1471,10 @@ class DisplayService:
         # ``PlayVideo`` loads it and the cursor names the frame.
         pb = self._media.playback(info.key)
         if pb is not None and pb.frames:
-            source: tuple[Any, ...] = ("playback", s.background_path, pb.cursor)
-        elif s.background_path:
-            # A cloud / user override beats the theme's own background.
-            source = ("override", s.background_path)
+            source: tuple[Any, ...] = ("playback", pb.serial, pb.cursor)
+        elif (chosen := s.chosen_file) is not None:
+            # A picture or video the user chose beats the theme's own.
+            source = ("override", chosen)
         else:
             path = self._themes.background_path(theme)
             animated = (path is not None
@@ -1660,13 +1538,13 @@ class DisplayService:
         clock_tuple = tuple(sorted(clock.items()))
         # User-edited elements fingerprint — flip changes whenever the user
         # adds / updates / deletes elements, so the cached overlay surface
-        # rebuilds without an explicit invalidate from each Command.
+        # rebuilds without an explicit invalidate from each Command.  EVERY
+        # field, read off the element: a hand-picked list here left out
+        # ``font`` and ``show_unit``, so a change to either reached the panel
+        # only because each Command also invalidates the scene.
         s = self._settings.for_device(info.key)
-        user_sig = tuple(
-            (e.id, e.type, e.x, e.y, e.color, e.size,
-             e.bold, e.italic, e.text, e.metric, e.format, e.source)
-            for e in (s.user_overlay_elements or ())
-        )
+        user_sig = tuple(tuple(vars(e).values())
+                         for e in (s.user_overlay_elements or ()))
         # Temp unit participates in the key so toggling °C ↔ °F via
         # SetTempUnit busts the overlay cache and the next render
         # picks up the new format-string + value-conversion path.
@@ -1679,15 +1557,121 @@ class DisplayService:
 
     # ── Split-mode overlay (Dynamic Island / Levita widescreen) ───────
 
-    def _composite_split_overlay(
+    def _inset(self, key: str, s: DeviceSettings,
+               visual_size: tuple[int, int]) -> list[Layer]:
+        """The panel's boxed picture over its background (``InsetChoice``),
+        under the metrics or over them -- or nothing: no box chosen, its source not
+        open, or no frame yet.  Only ``build_frame``: the box is the panel's,
+        not the theme's, so a theme's own still (``build_preview_surface``)
+        never carries it."""
+        if s.inset is None or (source := self._media.inset(key)) is None:
+            frame_log.debug("_inset: %s none (chosen=%s)", key, s.inset is not None)
+            return []
+        frame = self._latest(key, source, self._media.close_inset)
+        return [] if frame is None else [Inset(frame, inset_rect(visual_size, s.inset))]
+
+    def _module_element(self, key: str, s: DeviceSettings, theme: Theme,
+                        visual_size: tuple[int, int]) -> list[Layer]:
+        """The theme's module element (#328) -- a module's picture in the
+        rectangle the layout places, under the metrics -- or nothing: none
+        in the layout, the overlay switched off, its module not drawing, no
+        frame yet, or the rectangle off the panel."""
+        source = self._media.element(key)
+        if source is None or not s.overlay_enabled:
+            frame_log.debug("_module_element: %s none (open=%s overlay=%s)", key,
+                            source is not None, s.overlay_enabled)
+            return []
+        placed = next((e for e in resolve_overlay_elements(
+            theme.config, s.user_overlay_elements) if e.get("type") == "module"), None)
+        rect = None if placed is None else element_rect(
+            visual_size, int(placed.get("x", 0)), int(placed.get("y", 0)),
+            int(placed.get("width", 0)), int(placed.get("height", 0)))
+        if rect is None:
+            frame_log.debug("_module_element: %s nothing placed on the panel", key)
+            return []
+        frame = self._latest(key, source, self._media.close_element)
+        return [] if frame is None else [Inset(frame, rect)]
+
+    def _module_overlay(self, key: str,
+                        visual_size: tuple[int, int]) -> list[Layer]:
+        """The module's transparent picture ON TOP of the theme: background,
+        mask and metrics, below the Dynamic Island -- or nothing: no overlay
+        open, or no frame yet.  Full-panel; its alpha lets the theme show
+        through.  A new ``Inset`` per tick keeps the wire frame cache from
+        handing back an old overlay frame, and the preview carries it too."""
+        source = self._media.overlay(key)
+        if source is None:
+            frame_log.debug("_module_overlay: %s none", key)
+            return []
+        frame = self._latest(key, source, self._media.close_overlay)
+        if frame is None:
+            return []
+        rect = FitRect(visual_size[0], visual_size[1], 0, 0)
+        frame_log.debug("_module_overlay: %s %dx%d", key, frame.width, frame.height)
+        return [Inset(frame, rect)]
+
+    def _latest(self, key: str, source: Any,
+                close: Callable[[str], None]) -> RawFrame | None:
+        """*source*'s newest frame -- None when it has none this tick, or
+        when it is gone for good, which *close* ends (said once, not every
+        frame; the choice stays saved, so a resume opens it again)."""
+        try:
+            return source.latest()
+        except (CaptureNotReady, CaptureFailed) as e:
+            frame_log.debug("_latest: %s no frame this tick: %s", key, e)
+            return None
+        except OSError as e:
+            log.warning("_latest: %s's picture %s is gone (%s) -- closing it",
+                        key, source.name, e)
+            close(key)
+            return None
+
+    def _layers_over_background(
+        self, info: ProductInfo, s: DeviceSettings, overlay_key: Any,
+        overlay_surface: Any, visual_size: tuple[int, int],
+        profile: DeviceProfile | None, insets: Sequence[Layer] = (),
+        placed: Sequence[Layer] = (), overlays: Sequence[Layer] = (),
+    ) -> list[Layer]:
+        """What is drawn over the background, in order: the theme's module
+        element (*placed*, #328), the boxed picture (*insets*), the overlay,
+        a module's transparent overlay (*overlays*) ON TOP of them all, then
+        the Dynamic Island -- the box over the overlay instead when the panel
+        chose that (``over_metrics``, #335).
+        The Island stays on top: the C# draws it over every picture.  The
+        wire and the preview both draw these, so they cannot disagree."""
+        overlay = Overlay(overlay_key, overlay_surface)
+        over = s.inset is not None and s.inset.over_metrics
+        middle: list[Layer] = [overlay, *insets] if over else [*insets, overlay]
+        layers = [*placed, *middle, *overlays,
+                  *self._island(info, s, visual_size, profile)]
+        frame_log.debug("_layers_over_background: %s %d layer(s), box %s the metrics",
+                        info.key, len(layers), "over" if over else "under")
+        return layers
+
+    def _island(self, info: ProductInfo, s: DeviceSettings,
+                visual_size: tuple[int, int],
+                profile: DeviceProfile | None) -> list[Layer]:
+        """The split overlay (Dynamic Island) when the panel shows one, else
+        nothing -- 1600x720 widescreen only, an asset picked by (split_mode,
+        rotation, SUB byte) as the C# does.  Over EVERY picture: the C# draws
+        it in ``GenerateImage`` whenever ``is1600x720`` (UCScreenImage.cs:1144),
+        the theme's background, a cast and the video player alike."""
+        if not (s.split_mode and _is_widescreen_split(visual_size)):
+            return []
+        split = self._split_layer(info, s.split_mode, s.orientation,
+                                  profile.sub if profile is not None else 0)
+        frame_log.debug("_island: %s style %d -> %s", info.key, s.split_mode,
+                        split is not None)
+        return [split] if split is not None else []
+
+    def _split_layer(
         self,
         info: ProductInfo,
         split_mode: int,
         rotation: int,
         sub: int,
-        surface: Any,
-    ) -> Any:
-        """Composite the Dynamic Island PNG over ``surface`` (in place).
+    ) -> Split | None:
+        """The Dynamic Island layer, or None when there is no asset for it.
 
         Picks the asset by ``(split_mode, rotation)`` from
         ``SPLIT_OVERLAY_MAP`` — with the C#'s one exception: style 2 on a
@@ -1708,21 +1692,16 @@ class DisplayService:
                 "split overlay %s: no asset for (style=%d, rotation=%d)",
                 info.key, split_mode, rotation,
             )
-            return surface
+            return None
         overlay = self._split_cache.get(asset_name)
         if overlay is None:
             overlay = self._load_split_asset(asset_name)
             if overlay is None:
-                return surface
+                return None
             self._split_cache[asset_name] = overlay
             log.info("split overlay %s: cached %s (style=%d sub=%d)",
                      info.key, asset_name, split_mode, sub)
-        try:
-            return self._r.composite(surface, overlay, position=(0, 0))
-        except (OSError, ValueError, RuntimeError) as e:
-            log.warning("split overlay %s: composite failed: %s: %s",
-                        info.key, type(e).__name__, e)
-            return surface
+        return Split(asset_name, overlay)
 
     def _load_split_asset(self, asset_name: str) -> Any | None:
         """Load a split-overlay PNG from ``ui/gui/assets/``.
@@ -1812,29 +1791,3 @@ class DisplayService:
                         profile.encode_baseline)
         return self._r.encode_payload(surface, profile)
 
-
-# =========================================================================
-# Pure-Python fit algorithm
-# =========================================================================
-
-
-def _fit(
-    mode: FitMode,
-    src_w: int, src_h: int,
-    dst_w: int, dst_h: int,
-) -> tuple[int, int, int, int]:
-    """(fit_w, fit_h, x_offset, y_offset).
-
-    A thin adapter over :func:`~trcc.core.geometry.fit_rect_for_mode`, which
-    the ``Theme.zt`` exporter uses too.  The arithmetic lived here AND in the
-    exporter, so the trimmer's W/H buttons could mean one thing on screen and
-    another on the panel; one implementation makes that unrepresentable.
-    Parity with the previous inline version was measured over 1740 cases.
-    """
-    log.debug("_fit: mode=%s src_w=%s", mode, src_w)
-    rect = fit_rect_for_mode((src_w, src_h), (dst_w, dst_h), mode)
-    return rect.width, rect.height, rect.x, rect.y
-
-
-# Re-exported for unit tests
-fit = _fit

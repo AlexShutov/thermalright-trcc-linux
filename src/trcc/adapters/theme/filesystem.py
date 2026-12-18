@@ -270,16 +270,19 @@ class FileContentStore(ContentStore):
         """A theme directory wrapping ONE file — an image or a video.
 
         ``LoadImage`` and ``LoadVideo`` turn an arbitrary file the user picked
-        into a minimal theme so it appears in ``theme list`` like any other and
-        the ordinary ``LoadTheme`` path can render it.  ``LoadVideo``'s own
+        into a minimal theme so the ordinary ``LoadTheme`` path can render it,
+        and a saved ``image:<name>`` resolves back to it.  It is NOT listed:
+        ``theme list`` reads the per-resolution theme folders, never
+        ``single-<kind>/`` (measured 2026-11-13).  The directory is named by
+        the source's stem, so the same file loaded again reuses it.  ``LoadVideo``'s own
         docstring called itself "conceptually parallel to LoadImage"; they had
         the same twenty lines each, and this is those lines.
 
         Yields the unit; the caller installs its one payload file.  The
         ``trcc.json`` marker is written LAST, on a clean exit — deliberately,
         because a payload that fails half-way then leaves a directory with no
-        marker, which ``_has_theme_marker`` skips, so a broken load never
-        shows up in the theme list.  An exception leaves that markerless
+        marker, which ``is_theme_dir`` refuses, so a broken load is never
+        taken for a theme.  An exception leaves that markerless
         directory behind exactly as the hand-written versions did.
         """
         if self._paths is None:
@@ -388,6 +391,22 @@ class FileContentStore(ContentStore):
                  "yes" if dc is not None else "no",
                  "name" if name is not None else "content", dest_dir, ref)
         return ref
+
+    def overlay_elements(self, path: Path) -> list[dict]:
+        log.debug("overlay_elements: %s", path.name)
+        try:
+            config = json.loads(path.read_bytes())
+        except OSError as e:
+            raise ThemeError(f"cannot read overlay {path.name}: {e}") from e
+        except ValueError as e:
+            raise ThemeError(f"invalid overlay JSON: {e}") from e
+        if not isinstance(config, dict):
+            raise ThemeError("overlay JSON must be an object")
+        elements = config.get("elements", [])
+        if not isinstance(elements, list):
+            raise ThemeError(
+                "overlay JSON 'elements' must be a list of element dicts")
+        return [e for e in elements if isinstance(e, dict)]
 
     def resolve_ref(self, ref: str) -> Path | None:
         """Resolve a ref minted by a ``store_*`` method back to a path."""
@@ -650,6 +669,14 @@ class FileContentStore(ContentStore):
         out.write_bytes(png)
         return out
 
+    def write_background(self, theme_dir: Path, png: bytes) -> Path:
+        """Write the theme's own background picture -- see
+        ContentStore.write_background."""
+        out = ThemeDir(theme_dir).bg
+        log.info("write_background: %d byte(s) → %s", len(png), out)
+        out.write_bytes(png)
+        return out
+
     def copy_preview(self, src_theme_dir: Path, dst_theme_dir: Path) -> bool:
         """Copy one theme's tile to another — see ContentStore.copy_preview."""
         src = ThemeDir(src_theme_dir).preview
@@ -731,10 +758,13 @@ class FileContentStore(ContentStore):
         found = self._resolve_asset_ref(ref) if isinstance(ref, str) and ref else None
         if found is not None and found.is_dir():
             # A ref naming a FOLDER is a module's background (its settings),
-            # readable or not -- never a picture to draw.
-            log.debug("background_path: %s → a module's background (%s), no "
-                      "file", theme.name, ref)
-            return None
+            # readable or not -- never a picture to draw.  Its picture is the
+            # theme's own still beside it (SaveTheme writes one), which an
+            # export carries and a TRCC without the module shows.
+            still = ThemeDir(theme.path).bg
+            log.debug("background_path: %s → a module's background (%s), "
+                      "still %s", theme.name, ref, still.exists())
+            return still if still.exists() else None
         if isinstance(ref, str) and ref:
             resolved = self._resolve_asset_ref(ref)
             if resolved is not None:

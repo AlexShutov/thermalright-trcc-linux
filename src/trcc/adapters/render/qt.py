@@ -11,6 +11,8 @@ import io
 import logging
 import os
 import sys
+import threading
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,7 @@ from PySide6.QtGui import (
     QFontDatabase,
     QGuiApplication,
     QImage,
+    QImageReader,
     QPainter,
     QPen,
     QTransform,
@@ -35,6 +38,7 @@ from ...core.models import (
     RawFrame,
 )
 from ...core.ports import Renderer
+from . import turbojpeg
 
 log = logging.getLogger(__name__)
 frame_log = per_frame(__name__)
@@ -122,6 +126,49 @@ def _ensure_qt_app() -> None:
     else:
         log.debug("QtRenderer: reusing existing QGuiApplication")
     _register_bundled_fonts()
+    _load_image_plugins()
+
+
+_image_plugins_loaded = False
+
+
+def _load_image_plugins() -> None:
+    """Load Qt's image-format plugins now, on the thread that starts Qt.
+
+    Otherwise the first decode loads them, and that decode runs on a worker:
+    the Visualizer's tile pictures decode on ``trcc-VisualTile`` (measured
+    2026-12-03 -- its first JPEG mapped libqjpeg, libqgif, libqico and
+    libqicns).  Qt's plugin loader takes process-wide locks, and CI's 3.11 job
+    hung for 40 minutes with that worker inside ``loadFromData`` while the main
+    thread sat in the event loop (run 47003290824, test_hudgui).  Asking for
+    the supported formats loads every plugin once -- 4 MB, 2.5 ms -- so no
+    later decode, on any thread, has one left to load.
+    """
+    global _image_plugins_loaded
+    if _image_plugins_loaded:
+        return
+    _image_plugins_loaded = True
+    formats = QImageReader.supportedImageFormats()
+    log.info("_load_image_plugins: %d image formats ready on %s",
+             len(formats), threading.current_thread().name)
+
+
+@cache
+def _pillow_image() -> Any | None:
+    """Pillow's ``Image`` class, else None -- said once, in the log.
+
+    Used when there is no libturbojpeg (macOS pip installs): Pillow's JPEG
+    writer wraps the same libjpeg-turbo engine and takes ``subsampling=0``, so
+    frames stay 4:4:4 where Qt's writer would drop to 4:2:0 below quality 91.
+    """
+    try:
+        from PIL import Image
+    except ImportError:
+        log.info("Pillow is not installed -- JPEG frames use Qt's encoder")
+        return None
+    log.info("Pillow %s -- JPEG frames keep full colour (4:4:4) without TurboJPEG",
+             getattr(Image, "__version__", "?"))
+    return Image
 
 
 def _rgb_tuple_to_qcolor(color: tuple[int, ...]) -> QColor:
@@ -384,54 +431,77 @@ class QtRenderer(Renderer):
         return (bytes(surface.constBits()), surface.width(), surface.height(),
                 surface.bytesPerLine())
 
-    def _surface_to_pil(self, surface: Any) -> Any:
-        """QImage → Pillow RGB image (stride-aware; alpha is dropped for JPEG)."""
-        from PIL import Image
-
-        img = surface.convertToFormat(QImage.Format.Format_RGB888)
-        width, height = img.width(), img.height()
-        stride = img.bytesPerLine()
-        raw = bytes(img.constBits())
-        return Image.frombuffer(
-            "RGB", (width, height), raw, "raw", "RGB", stride, 1
-        )
-
     def encode_jpeg(self, surface: Any, quality: int = 95,
                     max_size: int = 0) -> bytes:
         """Encode QImage → JPEG bytes.  Optionally retry lower quality until ≤ max_size.
 
-        Encoded through Pillow with ``subsampling=0`` (4:4:4) rather than Qt's own
-        ``QImage.save("JPEG", q)``.  Qt keeps 4:4:4 only at its highest quality and
-        silently drops to **4:2:0 chroma subsampling** the moment ``encode_payload``'s
-        shrink loop lowers it (measured on Qt 6.12: q=95 → 1x1 luma/chroma; q≤85 →
-        luma 2x2, chroma 1x1).  That loop runs whenever a frame would ship over the
-        450 KB firmware ceiling of #251 — exactly the case where a saturated overlay
-        edge (a red gauge edge over a live theme) renders as a jagged chroma fringe on
-        the panel.  Pinning the sampling factors to 1x1 keeps colour edges clean at
-        every quality the loop reaches while still meeting ``max_size``.
+        Through TurboJPEG at full colour (4:4:4) where this system has it
+        (``turbojpeg.load``): Qt's own writer drops to 4:2:0 below quality 91,
+        exactly where this loop goes, and a saturated edge fringed (#336).
+        No TurboJPEG: Pillow, which keeps full colour at every quality
+        (``subsampling=0``) -- our fork's macOS path, so a 4:4:4 frame does not
+        fall back to Qt's chroma-subsampled writer there.  Without Pillow
+        either, Qt's writer, as before.
+        A frame that does not fit even at q=30 in 4:4:4 tries 4:2:0, so the
+        panel is never sent one its firmware drops (#251).
         """
         frame_log.debug("encode_jpeg: quality=%d max_size=%d", quality, max_size)
-        def _save(q: int) -> bytes:
-            frame_log.debug("_save: q=%s", q)
-            buffer = io.BytesIO()
-            self._surface_to_pil(surface).save(
-                buffer, "JPEG", quality=q, subsampling=0,
-            )
-            return buffer.getvalue()
-
-        data = _save(quality)
-        if not max_size or len(data) <= max_size:
-            return data
-        # Shrink-quality loop
-        for q in (85, 75, 60, 45, 30):
-            data = _save(q)
-            frame_log.debug("QtRenderer.encode_jpeg: q=%d size=%d (target ≤%d)",
-                      q, len(data), max_size)
-            if len(data) <= max_size:
+        encoder = turbojpeg.load()
+        pillow = _pillow_image()
+        attempts = [(q, turbojpeg.SAMP_444) for q in (quality, 85, 75, 60, 45, 30)]
+        if encoder is not None or pillow is not None:
+            attempts += [(q, turbojpeg.SAMP_420) for q in (60, 45, 30)]
+        data = b""
+        for q, sampling in attempts:
+            if encoder is not None:
+                data = encoder.encode(surface, q, sampling)
+            elif pillow is not None:
+                data = self._pillow_jpeg(surface, q, sampling)
+            else:
+                data = self._qt_jpeg(surface, q)
+            frame_log.debug("QtRenderer.encode_jpeg: q=%d samp=%d size=%d (target ≤%d)",
+                            q, sampling, len(data), max_size)
+            if not max_size or len(data) <= max_size:
                 return data
         log.warning("QtRenderer.encode_jpeg: %d bytes exceeds target %d "
                     "even at q=30", len(data), max_size)
         return data  # last attempt, may still exceed
+
+    @staticmethod
+    def _pillow_jpeg(surface: Any, quality: int, sampling: int) -> bytes:
+        """Pillow's JPEG writer at *sampling*: 4:4:4 (0) or 4:2:0 (2).
+
+        Converted to RGB888 first: its rows are three bytes a pixel, which is
+        the raw mode Pillow reads, and its stride is honoured so Qt's scanline
+        padding is never read as pixels."""
+        image_cls = _pillow_image()
+        if image_cls is None:
+            raise ImportError("Pillow is not installed")
+        rgb888 = QImage.Format.Format_RGB888
+        if surface.format() != rgb888:
+            surface = surface.convertToFormat(rgb888)
+        width, height, stride = surface.width(), surface.height(), surface.bytesPerLine()
+        raw = bytes(surface.constBits())
+        image = image_cls.frombuffer(
+            "RGB", (width, height), raw, "raw", "RGB", stride, 1,
+        )
+        out = io.BytesIO()
+        subsampling = 0 if sampling == turbojpeg.SAMP_444 else 2
+        image.save(out, "JPEG", quality=quality, subsampling=subsampling)
+        frame_log.debug("QtRenderer._pillow_jpeg: %dx%d q=%d subsampling=%d -> %d bytes",
+                        width, height, quality, subsampling, out.tell())
+        return out.getvalue()
+
+    @staticmethod
+    def _qt_jpeg(surface: Any, quality: int) -> bytes:
+        """Qt's own JPEG writer -- the encoder where TurboJPEG is missing."""
+        frame_log.debug("QtRenderer._qt_jpeg: q=%d", quality)
+        from PySide6.QtCore import QBuffer, QIODevice
+        qbuf = QBuffer()
+        qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
+        surface.save(qbuf, "JPEG", quality)
+        qbuf.close()
+        return bytes(qbuf.data().data())
 
     def encode_png(self, surface: Any) -> bytes:
         """Encode QImage → PNG bytes (lossless).
@@ -502,11 +572,9 @@ class QtRenderer(Renderer):
         ).convertToFormat(QImage.Format.Format_ARGB32)
 
     def from_raw_rgba(self, frame: RawFrame) -> Any:
-        """An ARGB surface over *frame*'s RGBA bytes -- alpha included, so a
-        module ``overlay`` over a theme keeps the theme visible where the
-        module is transparent."""
+        """RGBA8888 bytes as ARGB32, alpha kept: ``composite`` blends it
+        source-over.  From Alex Shutov's overlay mode (#335)."""
         frame_log.debug("from_raw_rgba: %dx%d", frame.width, frame.height)
-        # RGBA8888 keeps the alpha channel; ``composite`` blends it SourceOver.
         return QImage(
             frame.data, frame.width, frame.height,
             frame.width * BYTES_PER_PIXEL_RGBA,

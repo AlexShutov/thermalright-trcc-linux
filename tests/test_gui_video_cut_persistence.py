@@ -46,6 +46,30 @@ def _jpeg(w: int = 320, h: int = 320) -> bytes:
     return bytes(ba.data())
 
 
+class _DialogApp(CommandBus):
+    """The App a qtgui dialog talks to; each test answers ``dispatch``."""
+
+    @property
+    def events(self) -> EventBus:
+        return EventBus()
+
+    @property
+    def remote(self) -> bool:
+        return False
+
+
+class _PreviewBus(_DialogApp):
+    """A gui trimmer's bus: records each Command, answers the preview's."""
+
+    def __init__(self) -> None:
+        self.sent: list[Any] = []
+
+    def dispatch(self, cmd: Any) -> Any:
+        from trcc.core.results import ClipPreviewResult
+        self.sent.append(cmd)
+        return ClipPreviewResult(ok=True)
+
+
 def test_a_cut_video_becomes_the_background_as_delivered_and_survives_close(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -77,18 +101,18 @@ def test_a_cut_video_becomes_the_background_as_delivered_and_survives_close(
 
         window._on_video_cut_done(str(delivered))
 
-        assert app.settings.for_device(_KEY).background_path == str(delivered)
+        assert app.settings.for_device(_KEY).chosen_file == str(delivered)
         assert not (Path(app.platform.paths().user_content_dir())
                     / "backgrounds").exists(), "gui made its own copy again"
         window.close()          # closeEvent -> every handler's cleanup()
-        assert app.settings.for_device(_KEY).background_path == str(delivered), (
+        assert app.settings.for_device(_KEY).chosen_file == str(delivered), (
             "closing the GUI must not wipe the persisted background")
     finally:
         app.close()
     # Playback is the App's: a window closing leaves it playing, and the App
     # frees it when IT closes.
     assert app.media.playback(_KEY) is None, "closing the App must unload playback"
-    assert app.settings.for_device(_KEY).background_path == str(delivered)
+    assert app.settings.for_device(_KEY).chosen_file == str(delivered)
 
 
 # =========================================================================
@@ -115,7 +139,7 @@ def test_the_fit_buttons_carry_their_choice_out_of_the_panel(qtbot) -> None:
     from trcc.core.models import FitMode
     from trcc.ui.gui.uc_video_cut import UCVideoCut
 
-    panel = UCVideoCut()
+    panel = UCVideoCut(app=_PreviewBus())
     qtbot.addWidget(panel)
 
     # Untouched: the auto arm, which is what every export did before.
@@ -151,7 +175,7 @@ def test_the_trimmer_exports_at_the_frame_rate_pressed(qtbot) -> None:
     """
     from trcc.ui.gui.uc_video_cut import UCVideoCut
 
-    panel = UCVideoCut()
+    panel = UCVideoCut(app=_PreviewBus())
     qtbot.addWidget(panel)
     panel._video_path = "/nonexistent/clip.mp4"
     panel._start_ms, panel._end_ms = 0, 500
@@ -165,16 +189,6 @@ def test_the_trimmer_exports_at_the_frame_rate_pressed(qtbot) -> None:
         assert sig.args[4] == expected
 
 
-class _DialogApp(CommandBus):
-    """The App a qtgui dialog talks to; each test answers ``dispatch``."""
-
-    @property
-    def events(self) -> EventBus:
-        return EventBus()
-
-    @property
-    def remote(self) -> bool:
-        return False
 
 
 def test_qtgui_exports_at_the_frame_rate_chosen(qtbot) -> None:
@@ -236,3 +250,83 @@ def test_qtgui_sends_a_real_fit_mode(qtbot) -> None:
         dialog._on_export_clicked()
         sent_fit = [c for c in sent if isinstance(c, ExportVideoClip)][-1].fit_mode
         assert type(sent_fit) is FitMode and sent_fit is mode
+
+
+def test_the_trimmer_takes_the_apps_probe_and_asks_it_for_the_still(qtbot, tmp_path) -> None:
+    """The window dispatches ``ProbeVideoDuration`` and hands the panel the
+    answer -- its length sets the timeline -- and the first frame is the
+    App's: the panel dispatches ``PreviewClip`` for a still at 0.  The panel
+    ran ffprobe itself until 2026-11-05, and ffmpeg for the preview after
+    that; a window starting programs, which under a daemon may not even see
+    the file.
+
+    MUTATION CHECK: hand ``ClipPreview`` no bus -- nothing is dispatched."""
+    from trcc.core.commands import PreviewClip
+    from trcc.core.results import VideoDurationResult
+    from trcc.ui.gui.uc_video_cut import UCVideoCut
+
+    bus = _PreviewBus()
+    panel = UCVideoCut(app=bus)
+    qtbot.addWidget(panel)
+    clip = tmp_path / "clip.mp4"
+    panel.load_video(clip, VideoDurationResult(ok=True, path=str(clip),
+                                               duration_ms=2458, width=320, height=320))
+    assert (panel._duration_ms, panel._end_ms) == (2458, 2458)
+    (asked,) = [c for c in bus.sent if isinstance(c, PreviewClip)]
+    assert (asked.path, asked.start_ms, asked.still) == (clip, 0, True)
+
+    failed = UCVideoCut(app=_PreviewBus())
+    qtbot.addWidget(failed)
+    failed.load_video(clip, VideoDurationResult(ok=False, path=str(clip),
+                                                message="Could not read the duration"))
+    assert (failed._duration_ms, failed._lbl_info.text()) == (0, "Could not read the duration")
+
+
+
+class _FailingPreviewBus(_PreviewBus):
+    """The App's answer when the preview's ffmpeg cannot play the clip."""
+
+    def dispatch(self, cmd: Any) -> Any:
+        from types import SimpleNamespace
+
+        from trcc.core.commands import DeviceCanvas, TickClipPreview
+        from trcc.core.results import ClipPreviewResult
+        self.sent.append(cmd)
+        if isinstance(cmd, DeviceCanvas):
+            return SimpleNamespace(ok=False)
+        if isinstance(cmd, TickClipPreview):
+            return ClipPreviewResult(ok=True, message="this ffmpeg cannot play HEVC video")
+        return ClipPreviewResult(ok=True, active=True)
+
+
+def test_the_gui_trimmer_shows_why_the_preview_is_empty(qtbot) -> None:
+    """Over the empty picture, selectable so the command can be copied.
+
+    MUTATION CHECK: ignore ``ClipPreview.error`` in the tick -- the label
+    stays hidden and the box stays black."""
+    from trcc.ui.gui.uc_video_cut import UCVideoCut
+
+    panel = UCVideoCut(app=_FailingPreviewBus())
+    qtbot.addWidget(panel)
+    panel._video_path = "/clips/IMG_0001.MOV"
+    panel._seek_and_show(0)
+    panel._preview_tick()
+    assert (panel._lbl_preview_error.isVisibleTo(panel),
+            panel._lbl_preview_error.text()) == (True, "this ffmpeg cannot play HEVC video")
+    assert not panel._preview_timer.isActive()
+
+
+def test_the_qtgui_trimmer_shows_why_the_preview_is_empty(qtbot) -> None:
+    """MUTATION CHECK: ignore ``ClipPreview.error`` -- the info line is blank."""
+    from pathlib import Path
+
+    from trcc.ui.bus_bridge import BusBridge
+    from trcc.ui.qtgui.video_crop import VideoCropDialog
+
+    dialog = VideoCropDialog(_FailingPreviewBus(), BusBridge(EventBus()), "0402:3922")
+    qtbot.addWidget(dialog)
+    dialog._video_path = Path("/clips/IMG_0001.MOV")
+    dialog._start_play()
+    dialog._on_play_tick()
+    assert dialog._info.text() == "this ffmpeg cannot play HEVC video"
+    assert not dialog._playing

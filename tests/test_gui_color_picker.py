@@ -10,7 +10,8 @@ from __future__ import annotations
 import pytest
 from PySide6.QtCore import QPoint, Qt
 
-from trcc.ui.gui.color_and_add_panels import (
+from trcc.ui.gui.settings_look import gui_skin
+from trcc.ui.settings_panel.color_and_add_panels import (
     ColorPickerPanel,
     color_square_rgb,
     hue_strip_rgb,
@@ -44,7 +45,7 @@ def test_the_square_fades_to_white_across_and_black_down() -> None:
 
 
 def test_the_hue_strip_rebases_the_square_and_a_square_pick_does_not(qtbot) -> None:
-    panel = ColorPickerPanel()
+    panel = ColorPickerPanel(skin=gui_skin())
     qtbot.addWidget(panel)
     picked: list[tuple[int, int, int]] = []
     panel.color_changed.connect(lambda r, g, b: picked.append((r, g, b)))
@@ -63,7 +64,7 @@ def test_the_hue_strip_rebases_the_square_and_a_square_pick_does_not(qtbot) -> N
 
 
 def test_a_colour_set_from_outside_becomes_the_squares_hue(qtbot) -> None:
-    panel = ColorPickerPanel()
+    panel = ColorPickerPanel(skin=gui_skin())
     qtbot.addWidget(panel)
     panel.set_color(10, 20, 30)
     assert panel.color_square._base == (10, 20, 30)

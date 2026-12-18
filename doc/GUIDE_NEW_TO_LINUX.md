@@ -109,13 +109,9 @@ trcc gui
 
 You should see the same familiar interface you know from Windows. Click your device, pick a theme, done.
 
-**Want it to start automatically when you log in?**
-```bash
-trcc system autostart enable
-```
-
-This adds the autostart entry (no sudo needed). `trcc system autostart status`
-tells you whether it is on, and `disable` removes it again.
+**It starts automatically when you log in.** The first time you open `trcc gui`
+it turns autostart on (no sudo needed). `trcc system autostart status` tells you
+whether it is on, and `trcc system autostart disable` turns it off.
 
 ---
 
@@ -132,6 +128,9 @@ To see your device:
 ```bash
 trcc detect
 ```
+
+Or let TRCC walk you through it: `trcc quickstart` runs the doctor, scans for
+devices and tells you what to do next. It is safe to run any time.
 
 ---
 
@@ -225,6 +224,9 @@ Everything you could do on Windows works on Linux:
 | Check health | `trcc doctor` |
 | Set up permissions | `trcc system setup` |
 | Generate bug report | `trcc report` |
+| Guided first run | `trcc quickstart` |
+| Where my files and logs are | `trcc system paths` |
+| The upgrade command for my install | `trcc system upgrade` |
 | Update (Arch / Fedora / Ubuntu) | re-run the Step 3 line for your distro — it always fetches the latest |
 | Update (pipx) | `pipx upgrade trcc-linux` |
 | Start API server | `trcc serve` |

@@ -4,7 +4,7 @@
 
 A REST interface to the same command bus every other UI uses. Each endpoint builds a Command, dispatches it, and returns the Result as JSON — so anything here is also reachable from the CLI, the GUI, or your own client. The Commands themselves are documented in [`REFERENCE_COMMANDS.md`](REFERENCE_COMMANDS.md).
 
-**161 endpoints.**
+**163 endpoints.**
 
 ## Running it
 
@@ -43,13 +43,14 @@ Interactive docs are served at `/docs` while the API is running.
 | `POST /devices/{key}/display/boot-animation` | `BootAnimationResult` | Upload a multi-frame compressed boot animation to a SCSI LCD's flash. |
 | `POST /devices/{key}/display/brightness` | `BrightnessResult` | — |
 | `POST /devices/{key}/display/color` | `SendResult` | Push a solid-color frame to a connected LCD device. |
-| `POST /devices/{key}/display/create-theme` | `CreateThemeResponse` | Create + apply a custom theme from uploaded multipart files. |
+| `POST /devices/{key}/display/create-theme` | `CreateThemeResponse` | Create a theme from uploaded files, show it, and save it if named. |
 | `POST /devices/{key}/display/export-video` | `VideoExportResult` | Encode a clip into a loose ``Theme.zt`` sized for the device's panel. |
 | `POST /devices/{key}/display/fit-mode` | `FitModeResult` | — |
 | `POST /devices/{key}/display/game` | `GameModeResult` | Switch game mode and/or set its CPU threshold. |
+| `DELETE /devices/{key}/display/inset` | `Result` | Take the box away; the theme under it is untouched. |
+| `POST /devices/{key}/display/inset` | `Result` | Put a module's picture in a box over the panel's theme. |
 | `POST /devices/{key}/display/keepalive` | `KeepaliveResult` | Run a keepalive burst (resend the last frame N times). |
 | `POST /devices/{key}/display/load-video` | `ThemeResult` | Stage a video as a one-file theme and apply it to the device. |
-| `POST /devices/{key}/display/loop-video` | `LoopVideoResult` | Toggle whether playback wraps or sticks at the last frame. |
 | `POST /devices/{key}/display/mask` | `MaskApplyResult` | Apply a user-supplied mask. |
 | `POST /devices/{key}/display/mask-position` | `MaskPositionResult` | — |
 | `POST /devices/{key}/display/mask-visible` | `MaskVisibilityResult` | — |
@@ -63,6 +64,7 @@ Interactive docs are served at `/docs` while the API is running.
 | `DELETE /devices/{key}/display/overlay-elements/{element_id}` | `OverlayElementDeleteResult` | Remove an overlay element by id. |
 | `PATCH /devices/{key}/display/overlay-elements/{element_id}` | `OverlayElementResult` | Mutate fields on an existing user-edited overlay element. |
 | `POST /devices/{key}/display/pause-video` | `PauseVideoResult` | Pause / resume video playback. |
+| `POST /devices/{key}/display/place-module` | `OverlayElementResult` | Put what a module draws on the panel now in a rectangle of its layout. |
 | `POST /devices/{key}/display/play-video` | `VideoResult` | Start a video playback override on the device. |
 | `GET /devices/{key}/display/preview` | — | Return the device's current rendered frame as a PNG image. |
 | `WS /devices/{key}/display/preview/stream` | — | Stream JPEG-encoded preview frames over a WebSocket at ~5 fps. |
@@ -74,7 +76,7 @@ Interactive docs are served at `/docs` while the API is running.
 | `POST /devices/{key}/display/screencast/stop` | `ScreencastResult` | End the screen-capture session for *key*. |
 | `POST /devices/{key}/display/seek-video` | `SeekVideoResult` | Jump to a specific frame. |
 | `POST /devices/{key}/display/send-image` | `ThemeResponse` | Show an uploaded image on the LCD until the next theme load. |
-| `POST /devices/{key}/display/sleep` | `SendResult` | Blank the panel so it goes dark — the shutdown / turn-off action. |
+| `POST /devices/{key}/display/sleep` | `SendResult` | Blank the panel until ``POST /devices/{key}/display/restore-theme`` wakes it. |
 | `POST /devices/{key}/display/slideshow` | `SlideshowResult` | Turn the device's slideshow on / off. |
 | `PUT /devices/{key}/display/slideshow` | `SlideshowResult` | Set the theme list + interval for a device's slideshow. |
 | `GET /devices/{key}/display/snapshot` | `LcdSnapshotResult` | Return the persisted LCD state for one device. |
@@ -215,7 +217,7 @@ Interactive docs are served at `/docs` while the API is running.
 
 | Endpoint | Returns | Description |
 |---|---|---|
-| `GET /` | `dict` | — |
+| `GET /` | `dict` | The API's name, version and every endpoint it serves. |
 | `GET /health` | `dict` | Liveness probe — always reachable, no auth required. |
 | `POST /pair` | — | Exchange the terminal pairing code for the persistent API token. |
 

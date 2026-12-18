@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 
+from trcc.adapters.media.ffmpeg import FfmpegTool
 from trcc.adapters.theme.filesystem import FileContentStore
 from trcc.core.models import (
     FitMode,
@@ -121,6 +122,8 @@ class RecordingRenderer(Renderer):
     def from_raw_rgb24(self, frame: Any) -> Any:
         return _Surface(frame.width, frame.height)
 
+    from_raw_rgba = from_raw_rgb24
+
     def decode_image(self, data: bytes) -> Any:
         return _Surface(100, 100)
 
@@ -157,7 +160,7 @@ def display(renderer: RecordingRenderer, tmp_home: Path) -> DisplayService:
         themes=FileContentStore(),
         overlay=_StubOverlay(renderer),
         settings=settings,
-        media=MediaService(), backgrounds=BackgroundSlot(),
+        media=MediaService(video_tool=FfmpegTool()), backgrounds=BackgroundSlot(),
         paths=paths,
     )
 
@@ -729,7 +732,7 @@ def _display_real(renderer: RecordingRenderer, tmp_home: Path) -> DisplayService
         renderer=renderer, themes=FileContentStore(),
         overlay=OverlayService(renderer),          # REAL overlay → records draw_text
         settings=Settings(FakePaths(tmp_home)),
-        media=MediaService(), backgrounds=BackgroundSlot(),
+        media=MediaService(video_tool=FfmpegTool()), backgrounds=BackgroundSlot(),
         paths=FakePaths(tmp_home),
     )
 
@@ -849,7 +852,7 @@ def test_composing_without_a_mask_does_not_look_one_up_twice(
     themes = _CountingThemes()
     display = DisplayService(
         renderer=renderer, themes=themes, overlay=_StubOverlay(renderer),
-        settings=settings, media=MediaService(), backgrounds=BackgroundSlot(), paths=paths,
+        settings=settings, media=MediaService(video_tool=FfmpegTool()), backgrounds=BackgroundSlot(), paths=paths,
     )
 
     theme_dir = tmp_home / "PlainTheme"

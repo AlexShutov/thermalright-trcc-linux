@@ -26,7 +26,7 @@ from trcc.core.commands import (
     StopScreencast,
 )
 from trcc.core.events import Event, ScreencastStopped
-from trcc.core.models import SCREENCAST_TICK_S, PanelSource, RawFrame
+from trcc.core.models import SCREENCAST_TICK_S, MediaPlayerBackground, PanelSource, RawFrame
 from trcc.services.source_driver import TELL_AFTER_S, SourceDriver
 from trcc.services.source_driver import task_key as _live_task_key
 
@@ -79,7 +79,7 @@ def scheduler() -> SyncSendScheduler:
 def app(tmp_home: Path, scheduler: SyncSendScheduler) -> App:
     platform = FakePlatform(tmp_home)
     a = App(platform=platform, send_scheduler=scheduler,
-            renderer=_CliRenderer())
+            renderer=_CliRenderer(), audio=FakeMic())
     resp = bytearray(0xE100)
     resp[0] = 100                      # FBL=100 → 320x320
     platform.scsi.read_script.append(bytes(resp))
@@ -266,7 +266,7 @@ def test_driving_does_not_evict_the_device_sender(
     casting: App, scheduler: SyncSendScheduler,
 ) -> None:
     """The same trap, proved through the scheduler rather than by inspection."""
-    casting.start_sender(_KEY)
+    casting.senders.start(_KEY)
     assert _KEY in scheduler._tasks
 
     assert casting.dispatch(StartScreencast(key=_KEY, **_REGION)).ok
@@ -370,13 +370,13 @@ def test_a_cast_frame_is_queued_not_waited_for(
 
     MUTATION CHECK: send with the default ``wait=True`` -- this fails."""
     waits: list[bool] = []
-    real = casting.send
+    real = casting.senders.send
 
     def spy(key: str, payload: object, *, wait: bool = True) -> bool:
         waits.append(wait)
         return real(key, payload, wait=wait)
 
-    monkeypatch.setattr(casting, "send", spy)
+    monkeypatch.setattr(casting.senders, "send", spy)
 
     assert casting.dispatch(CaptureSourceFrame(key=_KEY, kind=PanelSource.SCREENCAST)).ok
     assert waits == [False]
@@ -458,7 +458,7 @@ def test_disconnecting_stops_a_module_sources_driver(
             self.closed = True
 
     source = _Still()
-    app.show_source("probe", _KEY, source, 30.0)
+    app.drawing.show_source("probe", _KEY, source, 30.0)
     assert live_key(_KEY, PanelSource.MODULE) in scheduler._tasks
 
     app.detach(_KEY)
@@ -488,10 +488,10 @@ def test_a_pushed_picture_is_not_painted_over_by_the_cast(casting: App) -> None:
 def test_a_blink_keeps_the_cast(casting: App, scheduler: SyncSendScheduler) -> None:
     """A wake or a replug drops the WIRE; the cast keeps going.
 
-    MUTATION CHECK: remove the driver in ``stop_sender`` again and every wake
+    MUTATION CHECK: remove the driver in ``SendWorkers.stop`` again and every wake
     freezes the panel on its last frame while every window says "casting".
     """
-    casting.stop_sender(_KEY)
+    casting.senders.stop(_KEY)
     assert task_key(_KEY) in scheduler._tasks
 
 
@@ -672,7 +672,7 @@ def test_the_metrics_actually_reach_the_screencast_pixels(tmp_home: Path) -> Non
     platform.scsi.read_script.append(bytes(resp))
     assert app.dispatch(ConnectDevice(key=_KEY)).ok
 
-    info = app.get(_KEY).info
+    info = app.connections.get(_KEY).info
     frame = RawFrame(data=bytes([128, 128, 128]) * (320 * 320),
                      width=320, height=320)
     theme = Theme(name="T", path=tmp_home, resolution=(320, 320))
@@ -725,7 +725,7 @@ def test_the_preview_shows_the_same_picture_as_the_panel(tmp_home: Path) -> None
     platform.scsi.read_script.append(bytes(resp))
     assert app.dispatch(ConnectDevice(key=_KEY)).ok
 
-    info = app.get(_KEY).info
+    info = app.connections.get(_KEY).info
     theme = Theme(name="T", path=tmp_home, resolution=(320, 320))
     app.active_themes[_KEY] = theme
     app.settings.for_device(_KEY).overlay_enabled = True
@@ -828,7 +828,7 @@ def threaded(tmp_home: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _driving(app: App) -> bool:
-    scheduler = app._send_scheduler
+    scheduler = app.senders._scheduler
     assert isinstance(scheduler, ThreadSendScheduler)
     return task_key(_KEY) in scheduler._threads
 
@@ -958,16 +958,12 @@ def test_a_broken_capture_warns_once_not_every_tick(
 
 
 @pytest.fixture
-def mic(app: App, monkeypatch: pytest.MonkeyPatch) -> FakeMic:
-    """Replace ``App.audio`` — a plain attribute (``app.py:216``).
-
-    Assigned HERE and not on ``_audio``: a probe that wrote ``app._audio``
-    silently measured the real ``AudioCapture`` instead and its reading
-    depended on whether the box running it had a microphone.
-    """
-    fake = FakeMic()
-    monkeypatch.setattr(app, "audio", fake)
-    return fake
+def mic(app: App) -> FakeMic:
+    """The fake microphone this file's App was built with (``App(audio=...)``)
+    -- never the real ``AudioCapture``, whose reading would depend on whether
+    the box running it has a microphone."""
+    assert isinstance(app.audio, FakeMic)
+    return app.audio
 
 
 def test_audio_off_mid_cast_releases_the_microphone(
@@ -1009,7 +1005,7 @@ def test_re_issuing_the_same_flag_does_not_churn_the_microphone(
 
 
 def test_stopping_one_cast_keeps_the_microphone_for_another(
-    tmp_home: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_home: Path,
 ) -> None:
     """Two panels, one microphone — the reason demand is asked per FLEET.
 
@@ -1019,6 +1015,7 @@ def test_stopping_one_cast_keeps_the_microphone_for_another(
     about the device in hand; this is the one that does not.
     """
     other = "87ad:70db"
+    mic = FakeMic()
     app = App(
         platform=MockPlatform(
             [{"vid": "0402", "pid": "3922", "fbl": 100},
@@ -1026,13 +1023,12 @@ def test_stopping_one_cast_keeps_the_microphone_for_another(
             tmp_home,
         ),
         send_scheduler=SyncSendScheduler(), renderer=_CliRenderer(),
+        audio=mic,
     )
-    app.attach(0x0402, 0x3922)
-    app.attach(0x87AD, 0x70DB)
+    app.connections.attach(0x0402, 0x3922)
+    app.connections.attach(0x87AD, 0x70DB)
     assert app.dispatch(ConnectDevice(key=_KEY)).ok
     assert app.dispatch(ConnectDevice(key=other)).ok
-    mic = FakeMic()
-    monkeypatch.setattr(app, "audio", mic)
 
     assert app.dispatch(StartScreencast(key=_KEY, audio=True, **_REGION)).ok
     assert app.dispatch(StartScreencast(key=other, audio=True, **_REGION)).ok
@@ -1169,7 +1165,7 @@ def test_a_cast_frame_writes_nothing_to_the_log(
     """
     import logging
 
-    from trcc.app import PREVIEW_BACKFILL_THREAD
+    from trcc.services.preview_backfill import PREVIEW_BACKFILL_THREAD
 
     _cast_frame(casting, {"cpu:temp": 41.0})
     with caplog.at_level(logging.DEBUG):
@@ -1262,8 +1258,8 @@ def test_stopping_one_cast_keeps_the_capture_for_another(
         ),
         send_scheduler=SyncSendScheduler(), renderer=_CliRenderer(),
     )
-    app.attach(0x0402, 0x3922)
-    app.attach(0x87AD, 0x70DB)
+    app.connections.attach(0x0402, 0x3922)
+    app.connections.attach(0x87AD, 0x70DB)
     assert app.dispatch(ConnectDevice(key=_KEY)).ok
     assert app.dispatch(ConnectDevice(key=other)).ok
     assert app.dispatch(StartScreencast(key=_KEY, audio=False, **_REGION)).ok
@@ -1366,11 +1362,10 @@ def test_a_stream_taking_over_still_ends_the_cast_properly(
     MUTATION CHECK: give ``SourceDriver`` one key per panel and the cast is
     never stopped."""
     import trcc.core.toolchain as toolchain
-    from tests.test_media_stream import _FakeReader
+    from tests.test_media_stream import fake_web_streams
     from trcc.core.commands import SetMediaPlayer
-    from trcc.services.media import MediaService
 
-    monkeypatch.setattr(MediaService, "stream_reader", _FakeReader)
+    fake_web_streams(monkeypatch)
     monkeypatch.setattr(toolchain, "present", lambda tool: True)
     heard: list[Event] = []
     casting.events.subscribe(ScreencastStopped, heard.append)
@@ -1403,7 +1398,7 @@ def test_a_stream_whose_sends_keep_failing_tells_every_ui_once(app: App) -> None
     told: list[ErrorOccurred] = []
     app.events.subscribe(ErrorOccurred, told.append)
     app.media.open_live(_KEY, PanelSource.MEDIA, _Failing())
-    app.settings.set_media_player_uri(_KEY, _Failing.name)
+    app.settings.set_background(_KEY, MediaPlayerBackground(_Failing.name))
     driver = SourceDriver(app, _KEY, PanelSource.MEDIA, STREAM_TICK_S)
 
     for now in range(round(TELL_AFTER_S / STREAM_TICK_S) + 20):
@@ -1417,10 +1412,10 @@ def test_a_stream_whose_sends_keep_failing_tells_every_ui_once(app: App) -> None
 def _reconnect(app: App) -> None:
     """Let the panel go and connect it again, as an unplug and replug do, in a
     SESSION: the connect's own ``DeviceConnected`` primes the blank panel
-    (``App._prime`` -> ``RestoreDeviceState``), as in a running App.  Only the
+    (``PanelPrime.prime`` -> ``RestoreDeviceState``), as in a running App.  Only the
     flag is switched on -- ``start_session`` would start the hotplug and
     metrics threads too."""
-    app._session = True
+    app.panel_prime.start()
     app.detach(_KEY)
     assert _KEY not in app.active_themes, "detach left the panel not blank"
     resp = bytearray(0xE100)
@@ -1469,9 +1464,10 @@ def test_a_cast_over_a_video_theme_resumes_without_the_video_taking_over(
     app: App, mic: FakeMic, tmp_home: Path,
 ) -> None:
     """The theme restored under the cast has a video of its own: the restore
-    must not play it.  Its ``PlayVideo`` sets ``background_path``, and the
-    one-source rule clears the cast's region -- the media-player theme's bug
-    (``b088bb50``), one branch down.
+    must not play it.  Its ``PlayVideo`` set ``background_path``, and the
+    one-source rule cleared the cast's region -- the media-player theme's bug
+    (``b088bb50``), one branch down.  (A theme's own video chooses nothing
+    now; the early return still keeps the cast's resume its own.)
 
     MUTATION CHECK: drop the early return for a cast that stays in
     ``LoadTheme`` and the region is cleared.
@@ -1490,17 +1486,19 @@ def test_a_cast_over_a_video_theme_resumes_without_the_video_taking_over(
 
     _reconnect(app)
 
+    from trcc.core.models import ThemeBackground
+
     s = app.settings.for_device(_KEY)
-    # The theme's video stays the chosen background UNDER the cast -- what
-    # the cast's off restores (2026-11-04) -- and does not take the panel.
-    assert (s.screencast_region, s.background_path) == (
-        (10, 20, 64, 48, False), str(vid / "Theme.mp4"))
+    # The theme's own background stays the choice UNDER the cast -- what the
+    # cast's off restores (2026-11-04) -- and its video does not take the panel.
+    assert (s.screencast_region, s.background) == (
+        (10, 20, 64, 48, False), ThemeBackground())
     assert s.display_source is PanelSource.SCREENCAST
     assert app.media.live_kind(_KEY) is PanelSource.SCREENCAST
 
 
 def test_a_cast_theme_comes_back_with_ONE_cast(
-    tmp_home: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_home: Path,
 ) -> None:
     """A theme saved while casting starts its own cast when it loads; the
     restore after it must not start a second one over it (a second
@@ -1518,8 +1516,7 @@ def test_a_cast_theme_comes_back_with_ONE_cast(
     # The real renderer: a save encodes the theme's thumbnail.
     platform = FakePlatform(tmp_home)
     app = App(platform=platform, send_scheduler=SyncSendScheduler(),
-              renderer=QtRenderer())
-    monkeypatch.setattr(app, "audio", FakeMic())
+              renderer=QtRenderer(), audio=FakeMic())
     resp = bytearray(0xE100)
     resp[0] = 100                      # FBL=100 → 320x320
     platform.scsi.read_script.append(bytes(resp))
@@ -1541,7 +1538,7 @@ def test_a_cast_theme_comes_back_with_ONE_cast(
 
 
 def test_a_cast_the_user_started_resumes_after_a_restart(
-    tmp_home: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_home: Path,
 ) -> None:
     """The restart half of the same decision: the App closes, a new one reads
     ``trcc.json`` and restores -- and the cast is there again, mic and all."""
@@ -1552,10 +1549,9 @@ def test_a_cast_the_user_started_resumes_after_a_restart(
     def started() -> tuple[App, FakeMic, SyncSendScheduler]:
         platform = FakePlatform(tmp_home)
         scheduler = SyncSendScheduler()
-        a = App(platform=platform, send_scheduler=scheduler,
-                renderer=_CliRenderer())
         fake = FakeMic()
-        monkeypatch.setattr(a, "audio", fake)
+        a = App(platform=platform, send_scheduler=scheduler,
+                renderer=_CliRenderer(), audio=fake)
         resp = bytearray(0xE100)
         resp[0] = 100                  # FBL=100 → 320x320
         platform.scsi.read_script.append(bytes(resp))
@@ -1624,7 +1620,7 @@ def test_the_picked_background_stays_under_the_cast_and_comes_back(
     assert app.dispatch(SetBackground(key=_KEY, path=picked)).ok
     assert app.dispatch(StartScreencast(key=_KEY, audio=False, **_REGION)).ok
     s = app.settings.for_device(_KEY)
-    assert (s.display_source, s.background_path) == (PanelSource.SCREENCAST, str(picked))
+    assert (s.display_source, s.chosen_file) == (PanelSource.SCREENCAST, str(picked))
 
     sent = _recording(app, monkeypatch)
     caplog.clear()
@@ -1635,7 +1631,7 @@ def test_the_picked_background_stays_under_the_cast_and_comes_back(
     assert [r.getMessage() for r in caplog.records
             if r.levelno >= logging.WARNING and "failed" in r.getMessage()] == []
     s = app.settings.for_device(_KEY)
-    assert (s.display_source, s.background_path) == (PanelSource.BACKGROUND, str(picked))
+    assert (s.display_source, s.chosen_file) == (PanelSource.BACKGROUND, str(picked))
     # The picture the panel gets: the picked green, not the theme's blue.
     surface = app.display.build_preview_surface(
         info=app.devices[_KEY].info, theme=app.active_themes[_KEY], sensors={})
@@ -1657,7 +1653,7 @@ def test_a_source_that_takes_the_panel_never_flashes_the_old_state(
     """Superseded -- another source chose the panel -- the cast ends and
     nothing old comes back first.  MUTATION CHECK: make ``_end_cast``
     dispatch StopScreencast."""
-    from trcc.core.commands.device import _LIVE_KINDS
+    from trcc.core.commands.cast import _LIVE_KINDS
 
     sent = _recording(casting, monkeypatch)
     stopped: list[Event] = []
@@ -1671,7 +1667,7 @@ def test_a_source_that_takes_the_panel_never_flashes_the_old_state(
 def test_a_capture_gone_for_good_restores_the_panel(
         casting: App, monkeypatch: pytest.MonkeyPatch) -> None:
     """As the user's off: what the panel showed before comes back."""
-    from trcc.core.commands.device import _LIVE_KINDS
+    from trcc.core.commands.cast import _LIVE_KINDS
 
     sent = _recording(casting, monkeypatch)
     _LIVE_KINDS[PanelSource.SCREENCAST].failed(casting, _KEY)

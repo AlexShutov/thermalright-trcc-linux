@@ -310,8 +310,9 @@ same App behind the same `CommandBus` port, so nothing below changes.
   closes that UI only; the panels keep playing (decided 2026-09-29). `trcc kill`
   is the one way to quit: it stops the App, which puts the panels to sleep, and
   every open UI closes with it. If the App crashes, each open UI restarts and
-  finds or starts a new one. (On Windows each UI runs its own App, so there
-  Exit does quit.)
+  finds or starts a new one. (Windows shares one App too, over a named pipe,
+  since f30dc462 / 9.11.0. Only a platform with no IPC channel at all runs
+  an App per UI, and there Exit does quit.)
 - **Every UI shows the same truth.** What is on the panel, whether a cast is
   running, which theme is loaded: all UIs agree, because all of them read it
   from the App.
@@ -358,8 +359,8 @@ Mode (below) is the mechanism this rests on.
 ### Layer Map
 - **Models** (`core/models.py`): Pure dataclasses, enums, domain constants — zero logic, zero I/O, zero framework deps.
 - **Services** (`services/`): Core hexagon — all business logic, pure Python. `DisplayService` (`services/display.py`) delegates to the active `Renderer`; `OverlayService` uses the injected Renderer for compositing/text.
-- **Paths** (`core/ports.py`): `Paths` ABC — per-OS subpaths (theme/web/mask/user dirs) derived from `data_dir`/`config_dir`/`user_content_dir`. Each `Platform` returns its concrete `Paths`. Zero adapter imports.
-- **Devices** (`core/ports.py` ABCs + `adapters/device/`): one unified `Device` ABC. Wire adapters `ScsiLcd`/`HidLcd`/`BulkLcd`/`LyLcd` (`adapters/device/{scsi,hid,bulk,ly}_lcd.py`) + `Led` (`led.py`), each *is* the device that speaks its wire. Built by `DEVICES[info.wire]`.
+- **Paths** (`core/ports/paths.py`): `Paths` ABC — per-OS subpaths (theme/web/mask/user dirs) derived from `data_dir`/`config_dir`/`user_content_dir`. Each `Platform` returns its concrete `Paths`. Zero adapter imports.
+- **Devices** (`core/ports/device.py` ABCs + `adapters/device/`): one unified `Device` ABC. Wire adapters `ScsiLcd`/`HidLcd`/`BulkLcd`/`LyLcd` (`adapters/device/{scsi,hid,bulk,ly}_lcd.py`) + `Led` (`led.py`), each *is* the device that speaks its wire. Built by `DEVICES[info.wire]`.
 - **Composition root** (`_boot.py` + `app.py`): `_boot.trcc()` returns an `AppProxy` to the shared App, or builds an in-process `App` for a reason `_boot._local_reason` names. `App` owns the services, the `EventBus`, and the one Command bus (`app.dispatch`). Replaces the old `ControllerBuilder`.
 - **Views** (`ui/gui/`): PySide6 GUI adapter. `TRCCApp` (`ui/gui/trcc_app.py`, thin shell) + `LCDHandler`/`LEDHandler` (one per device). `ui/qtgui/` is the in-progress native-skin rebuild.
 - **CLI** (`ui/cli/`): Typer CLI adapter (package). Thin wrappers that build Commands and `app.dispatch(...)` them.
@@ -367,8 +368,8 @@ Mode (below) is the mechanism this rests on.
 - **Config** (`services/settings.py`): `Settings` — mutable app + per-device state (resolution, language, orientation, temperature unit, mask/theme, each device's overlay layout), persisted to **`trcc.json`** in `paths.config_dir()` (atomic tmp→fsync→rename, schema-versioned). Reached via `app.settings` in-process; **`AppProxy` refuses it**, so a daemon-mode UI dispatches a Command/Query instead.
 - **Entry**: `trcc._entry:main` (console script / `python -m trcc`) → `ui/cli` → `_boot.trcc()` → `App` (composition root: `current_platform()` + `DEVICES[wire]`).
 - **Wires**: each device adapter speaks its protocol — SCSI (LCD frames), HID (handshake/resolution), Bulk, LY, LED (RGB effects + segment displays). See "Two-Factory Chain" + the ABC tables below.
-- **Platform** (`core/ports.py` + `adapters/system/`): `Platform` ABC in core; per-OS subclass in `adapters/system/{linux,windows,macos,bsd}.py`, dispatched by `current_platform()` (`sys.platform`). DI'd everywhere as `app.platform`.
-- **Sensors** (`adapters/sensors/`): `SensorEnumerator` (ABC in `core/ports.py`) built per-OS by the aggregator (`adapters/sensors/aggregator.py`) — hwmon, LHM, SMC, sysctl, psutil, pynvml plugins, each self-guarding at runtime. `snapshot()` yields the typed `HardwareMetrics` every consumer observes.
+- **Platform** (`core/ports/platform.py` + `adapters/system/`): `Platform` ABC in core; per-OS subclass in `adapters/system/{linux,windows,macos,bsd}.py`, dispatched by `current_platform()` (`sys.platform`). DI'd everywhere as `app.platform`.
+- **Sensors** (`adapters/sensors/`): `SensorEnumerator` (ABC in `core/ports/sensors.py`) built per-OS by the aggregator (`adapters/sensors/aggregator.py`) — hwmon, LHM, SMC, sysctl, psutil, pynvml plugins, each self-guarding at runtime. `snapshot()` yields the typed `HardwareMetrics` every consumer observes.
 - **CI**: `release.yml` (Linux RPM/DEB/Arch), `windows.yml` (PyInstaller + Inno Setup), `macos.yml` (PyInstaller + create-dmg), plus `ci.yml` (lint, types, tests on 3.10-3.12 + a Windows subset), `codeql-analysis.yml` and `stale.yml`.
 - **On-demand download**: Theme/Web/Mask archives fetched from GitHub at runtime by `DataInstallService` (`services/data_install.py`) via the repo adapters (`adapters/repo/`: `github_releases.py`, `http.py`).
 
@@ -501,19 +502,19 @@ The key sits in the class definition rather than floating above it, so it cannot
 ```
 current_platform()                  ← OS dispatch    → Platform
     Platform.scan_devices()         ← OS-specific    → list[DeviceInfo]
-        App.attach(vid, pid)        ← composition root
+        Connections.attach(vid, pid) ← App.connections, DEVICES injected
             DEVICES[info.wire]      ← wire           → Device subclass
                 Platform.open_transport(wire, …)     → Transport (Wire→opener table)
                     ScsiLcd(info, transport)  (or HidLcd / BulkLcd / LyLcd / Led)
 ```
 
-**Why registries**: OCP at every layer, and the axes **add** rather than multiply. New OS = one subclass, one new file. New wire = one subclass, one new file. New wire needing a *new kernel interface* = one row in `BaseOS._transport_openers` — not a new abstract method on `Platform` implemented four times. Zero touchpoints in callers (`_boot.trcc`, `App.attach`).
+**Why registries**: OCP at every layer, and the axes **add** rather than multiply. New OS = one subclass, one new file. New wire = one subclass, one new file. New wire needing a *new kernel interface* = one row in `BaseOS._transport_openers` — not a new abstract method on `Platform` implemented four times. Zero touchpoints in callers (`_boot.trcc`, `Connections.attach`).
 
 **Verification**: `dev/smoke_factories.py` asserts both registries are populated and dispatch correctly — runs on the dev box without any OS-specific tooling installed.
 
 ## Daemon Mode (`TRCC_DAEMON`)
 
-One background process per user owns USB and every panel, and serves the CLI, API, gui and qtgui over a Unix domain socket. It is the default: any UI finds the running App or starts it (`daemon.ensure_daemon()`). A UI builds its own in-process App only for a reason `_boot._local_reason` names: `TRCC_DAEMON` set to anything but `1` (tests, dev mocks, profilers), no `AF_UNIX` (CPython on Windows, every build), root elevated from a user (`sudo`/`run0`/`pkexec`/`doas` — a root login or root service shares an App like any user), or a stand-in platform (mock, fake, dev subclass) — or when the App fails to start (WARNING, then in-process).
+One background process per user owns USB and every panel, and serves the CLI, API, gui, hudgui and qtgui over a Unix domain socket (a named pipe on Windows, `\\.\pipe\trcc-<user SID>`, since f30dc462). It is the default: any UI finds the running App or starts it (`daemon.ensure_daemon()`). A UI builds its own in-process App only for a reason `_boot._local_reason` names: `TRCC_DAEMON` set to anything but `1` (tests, dev mocks, profilers), no IPC channel for this platform (`ipc.channel()` is None), root elevated from a user (`sudo`/`run0`/`pkexec`/`doas` — a root login or root service shares an App like any user), or a stand-in platform (mock, fake, dev subclass) — or when the App fails to start (WARNING, then in-process).
 
 ### Composition root
 
@@ -533,7 +534,7 @@ What `trcc()` returns depends on environment:
 | Situation | Returns | Behaviour |
 |---|---|---|
 | default (`TRCC_DAEMON` unset or `1`) | `AppProxy` | finds or starts the App via `daemon.ensure_daemon()`; each `dispatch(cmd)` is one socket round-trip |
-| `TRCC_DAEMON=0`, root under sudo/pkexec/doas, a stand-in platform, or no `AF_UNIX` (Windows) | real `App` | in-process, from the passed `platform` / `renderer` (auto-detected when omitted) |
+| `TRCC_DAEMON=0`, root under sudo/pkexec/doas, a stand-in platform, or no IPC channel (`ipc.channel()` is None) | real `App` | in-process, from the passed `platform` / `renderer` (auto-detected when omitted) |
 | the App fails to start | real `App` | WARNING, then in-process |
 
 `AppProxy` (`proxy.py`) implements the **`CommandBus` port** (`dispatch`,
@@ -581,8 +582,11 @@ and serializes the Result back:
 - **Donor matrix**: SCSI verified end-to-end through the shared App. HID / Bulk /
   LY / LED take the same `App.dispatch` with JSON in front; real-hardware
   confirmation is still owed.
-- **Windows**: no `AF_UNIX`, so every UI builds its own in-process App and UIs
-  there do not share panels.
+- **Windows**: shares one App over a named pipe since f30dc462 (9.11.0); the
+  exes still need administrator until the SYSTEM service for SCSI and PawnIO
+  lands (memory `project_windows_c_split_plan.md`). This line said "no
+  AF_UNIX, every UI builds its own App" until 2026-11-11, a month after it
+  stopped being true.
 
 ## THE RULE: every function gets a log line — new code AND old code
 
@@ -1030,11 +1034,13 @@ Zero tolerance for security issues. Fix within hexagonal architecture — never 
 - Don't close issues until reporter confirms the fix works
 - Every reply ends with funding footer: `\n\n---\nIf this project helps you, consider [buying me a beer](https://buymeacoffee.com/Lexonight1) 🍺 or [Ko-fi](https://ko-fi.com/lexonight1) ☕`
 - Check if reporter is a donor (README thanks section) — thank by name if so
-- **Package upgrade instructions must be copy-paste ready** — always provide the full `wget -c <URL>` + install command so users can paste directly into their terminal. Use the actual download URL from `gh release view --json assets`, not just "go to Releases page". Distro-specific:
-  - Arch: `wget -c <url>.pkg.tar.zst && sudo pacman -U trcc-linux-*.pkg.tar.zst`
-  - Fedora: `wget -c <url>.rpm && sudo dnf install ./trcc-linux-*.rpm`
-  - Ubuntu/Debian (legacy): `wget -c <url>.legacy_all.deb && sudo apt install ./trcc-linux_*.legacy_all.deb`
-  - Ubuntu/Debian (standard): `wget -c <url>.deb && sudo apt install ./trcc-linux_*.deb`
+- **Package upgrade instructions must be copy-paste ready** — always the full download + install command so users can paste it directly. The line is the APP's own (`Platform.upgrade_hint`, `download_and_install` in `adapters/system/_base.py`): `wget -O /tmp/<asset>`, never `-c` — continuing onto a stale file of the same name corrupts it or keeps the old one (#181). This list said `wget -c` until 2026-11-11, contradicting the app. Use the fixed-name `latest` aliases (`.../releases/latest/download/<asset>`), and check `/releases/latest` is a `v*` tag first (a module release has taken Latest). Match how the reporter installed:
+  - Arch: `wget -O /tmp/trcc-linux-latest-any.pkg.tar.zst <url> && sudo pacman -U /tmp/trcc-linux-latest-any.pkg.tar.zst`
+  - Fedora: `sudo dnf install https://github.com/Lexonight1/thermalright-trcc-linux/releases/latest/download/trcc-linux-latest.fc$(rpm -E %fedora).noarch.rpm`
+  - Ubuntu/Debian (legacy): `wget -O /tmp/trcc-linux-latest.legacy_all.deb <url> && sudo apt install /tmp/trcc-linux-latest.legacy_all.deb`
+  - Ubuntu/Debian (standard): `wget -O /tmp/trcc-linux-latest_all.deb <url> && sudo apt install /tmp/trcc-linux-latest_all.deb`
+  - pipx: `pipx upgrade trcc-linux`
+  - The AUR's `thermalright-trcc(-git)` is not ours: refer its problems to its maintainer (memory `feedback_aur_issues_go_to_its_maintainer.md`)
 
 ## Deployment
 - Default branch: `main`
@@ -1136,6 +1142,15 @@ Non-Linux bugs get the slowest, most disciplined approach in this repo. The Linu
    (not in stock Fedora), `pkg install p7zip` (deleted from FreeBSD as
    vulnerable), `pkg_add ffmpeg` (no such package on NetBSD).  Every one had
    been shipping.
+3b. **`python3.12 dev/tools/install_routes.py`** — runs every install route
+   `doc/GUIDE_INSTALL.md` gives, verbatim, in a capped container against a
+   wheel of the tree, then asks the installed TRCC where PySide6, `hid` and
+   dbus/gi came from.  ~4 min a route, one at a time: about an hour, so say so
+   before starting.  Online, so it cannot be a test;
+   `tests/test_install_routes.py` gates offline that every section installing
+   TRCC has a route or a stated reason.  A **BROKEN** row blocks: a command we
+   print does not install.  Earned 2026-12-02: a pipx change measured on five
+   distros broke Alpine, where PyPI has no musl PySide6.
 4. Commit + push existing changes to `main`
 5. Bump the version — **exactly two literals**: `src/trcc/__version__.py` and
    `pyproject.toml`.  **Do NOT add one to `flake.nix`** — it derives the version
@@ -1150,6 +1165,17 @@ Non-Linux bugs get the slowest, most disciplined approach in this repo. The Linu
    bump, its output is not deterministic and that's a bug.)
 7. Update `doc/CHANGELOG.md` — **this is the version history**.  `__version__.py`
    no longer holds a history block; its docstring points here.
+7b. **Sweep the hand-written docs** — README, `doc/GUIDE_*.md`, `LEXICON.md`,
+   `METHOD*.md`, `CONTRIBUTING.md`, `doc/SEND_FOUNDATION.md`.  For each line of
+   the new CHANGELOG entry, read what they say about that area and fix what
+   the release made untrue; for each class, method or file the release renamed
+   or removed, grep them for the old name.  The generated `doc/REFERENCE_*.md`
+   and man pages keep themselves current; these do not, and they are what a
+   contributor — and the next Claude session — reads first.  Measured on
+   v9.12.3 (0e68e72a): six files stale, among them a README command that
+   exits (`trcc serve --host 0.0.0.0` without the token a LAN bind requires)
+   and a LEXICON with none of the release's 13 new class names.  Done in the
+   release's own docs commit, before step 9's lint + test.
 8. Update `release.yml` inline package specs — download URLs use fixed-name aliases, so no version appears in guide/README URLs.
 9. Lint + test again
 10. Commit + push version bump to `main`

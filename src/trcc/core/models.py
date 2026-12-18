@@ -12,11 +12,17 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal
 
-from .i18n import weekdays
+from ._safe import is_under
+from .factory import FallBackTo, Registry
 from .logs import per_frame
 
 log = logging.getLogger(__name__)
 frame_log = per_frame(__name__)
+
+#: The name every TRCC release package goes by (rpm, deb, pacman).  A package
+#: by any other name that installed TRCC is someone else's -- the AUR's
+#: ``thermalright-trcc`` (#333, #337).
+OUR_PACKAGE = "trcc-linux"
 
 # ── The IPC boundary ─────────────────────────────────────────────────────
 #: Field metadata for a value that exists only in this process -- a live
@@ -412,6 +418,43 @@ def parse_device_key(key: str) -> tuple[int, int, str]:
     return int(vid, 16), int(pid, 16), unit
 
 
+#: A device key as a person may type it: any case, an optional opaque unit.
+_TYPED_DEVICE_KEY = re.compile(r"[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}(@.+)?")
+
+
+def is_device_key(key: str) -> bool:
+    """Whether *key* names a device: ``vvvv:pppp`` or ``vvvv:pppp@unit``, any case."""
+    found = _TYPED_DEVICE_KEY.fullmatch(key) is not None
+    frame_log.debug("is_device_key: %r -> %s", key, found)
+    return found
+
+
+def canonical_device_key(key: str) -> str:
+    """*key* in the one spelling :func:`format_device_key` writes, if it is one.
+
+    A key reaches the App from whatever a person typed -- an API path, a CLI
+    argument, a script's JSON -- and ``87AD:70DB`` named the same cooler as
+    ``87ad:70db`` to them and a different one to every dict keyed on it.  The
+    App took the uppercase one for a second device, attached it over the live
+    panel's entry, and lost the panel until a restart (#334).  Anything that is
+    not a device key (a module name, a path name) comes back untouched; so does
+    the unit, which is opaque.
+
+    A per-frame Command is built with a key that is already canonical, and
+    going the long way cost ~19,000 instructions per Command (5x building
+    one).  Lowercase already IS the one spelling, or is not a key at all --
+    both come back untouched -- so that case returns at once.
+    """
+    if key == key.lower():
+        return key
+    if not is_device_key(key):
+        frame_log.debug("canonical_device_key: %r is not a device key", key)
+        return key
+    canonical = format_device_key(*parse_device_key(key))
+    frame_log.debug("canonical_device_key: %r -> %r", key, canonical)
+    return canonical
+
+
 @dataclass(frozen=True, slots=True)
 class DeviceInfo:
     """Live device, produced by Platform.scan_devices().
@@ -559,10 +602,16 @@ class LedHandshakeResult:
 # Frame & theme models
 # =========================================================================
 
+#: Bytes per pixel of a raw frame: RGB24 (three) or RGBA (four).  Named so a
+#: frame's byte length says its layout without a bare 3 or 4 in the code.
+BYTES_PER_PIXEL_RGB = 3
+BYTES_PER_PIXEL_RGBA = 4
+
 
 @dataclass(frozen=True, slots=True)
 class RawFrame:
-    """Decoded video frame — RGB24 bytes.  Handed to Renderer."""
+    """Decoded video frame — RGB24 bytes, or RGBA when a module's picture
+    carries transparency (``width*height*4``).  Handed to Renderer."""
     #: Out of the repr — a decoded RGB24 frame is megabytes.  ``bytearray`` is
     #: admitted because a capture may hand over a buffer it reuses; the
     #: renderer copies it (test_a_grab_becomes_a_surface_that_owns_its_pixels).
@@ -570,13 +619,14 @@ class RawFrame:
     width: int
     height: int
 
-
-#: Bytes per pixel of a frame handed to a Renderer: an opaque RGB24 picture
-#: (``width*height*3``) or, for a module OVERLAY over a theme, an RGBA one
-#: (``width*height*4``) whose alpha lets the theme show through the transparent
-#: parts.  ``DisplayService._overlay_surface`` tells the two apart by length.
-BYTES_PER_PIXEL_RGB = 3
-BYTES_PER_PIXEL_RGBA = 4
+    @property
+    def has_alpha(self) -> bool:
+        """Whether the bytes are RGBA -- four per pixel, not three.  A
+        module's boxed picture over the metrics lets the theme show through
+        where it is transparent (#335, Alex Shutov's overlay mode)."""
+        alpha = len(self.data) == self.width * self.height * BYTES_PER_PIXEL_RGBA
+        frame_log.debug("RawFrame.has_alpha: %dx%d -> %s", self.width, self.height, alpha)
+        return alpha
 
 
 @dataclass(frozen=True, slots=True)
@@ -743,6 +793,9 @@ class SensorReading:
     value: float
     unit: str
     label: str = ""
+    #: What it measures, in plain words -- a module's own reading says so
+    #: (``ModuleMetric.explanation``); a picker shows it as the tooltip.
+    explanation: str = ""
 
 
 # =========================================================================
@@ -771,15 +824,166 @@ class PanelSource(str, Enum):
     BACKGROUND = "background"
 
 
-#: The ``DeviceSettings`` fields that name a display source -- the ONE list.
-#: One is set at a time: setting one clears the rest (``Settings``'s
-#: ``_only_source``), and every reader takes it from here, so none can forget
-#: one: the slideshow's watch left ``module_source`` out of its own copy, and
-#: a module's picture took the panel unseen (2026-11-04).  In the order a
-#: stale config with several set is read; ``background_path`` last, being an
-#: override of the theme's own background -- BACKGROUND either way.
-DISPLAY_SOURCE_FIELDS: tuple[str, ...] = (
-    "screencast_region", "media_player_uri", "module_source", "background_path")
+# =========================================================================
+# What a panel's background is -- the user's ONE choice
+# =========================================================================
+
+
+#: Every kind of background choice, by the ``kind`` it is saved under.  An
+#: unknown kind (a newer TRCC's) reads as the theme's own background.
+BACKGROUND_CHOICES: Registry[str, type[BackgroundChoice]] = Registry(
+    "background choice", on_missing=FallBackTo("theme"))
+
+
+@dataclass(frozen=True)
+class BackgroundChoice:
+    """What the user chose to fill a panel's background -- ONE value.
+
+    It replaces four nullable settings fields kept consistent by hand
+    (``_only_source``, gone), which let a theme playing its OWN video overwrite
+    the user's choice (tests/test_background_choice.py).  Choosing something
+    replaces this value; nothing else writes it.  A screencast is not a
+    choice here: it goes ON TOP and the choice under it survives
+    (``DeviceSettings.screencast_region``).
+
+    Each kind names itself in its class line (``kind="picture"``); the saved
+    form is its fields plus that ``kind``.
+    """
+
+    kind: ClassVar[str] = ""
+    #: Which source this choice puts on the panel -- what every UI is told
+    #: (``DeviceSettings.display_source``).  A picture or a video is the
+    #: background slot, as the theme's own is.
+    source: ClassVar[PanelSource] = PanelSource.BACKGROUND
+
+    def __init_subclass__(cls, kind: str = "", **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if kind:
+            cls.kind = kind
+            BACKGROUND_CHOICES.register(kind)(cls)
+            log.debug("BackgroundChoice: %s is %r", cls.__name__, kind)
+
+    def to_json(self) -> dict[str, Any]:
+        """The saved form: the fields, and which kind it is."""
+        saved = {"kind": self.kind, **{f.name: getattr(self, f.name)
+                                       for f in fields(self)}}
+        log.debug("BackgroundChoice.to_json: %s", saved)
+        return saved
+
+    @staticmethod
+    def from_json(data: Any) -> BackgroundChoice:
+        """A saved choice back; anything unreadable is the theme's own."""
+        kind = data.get("kind", "") if isinstance(data, Mapping) else ""
+        cls = BACKGROUND_CHOICES[kind]       # an unknown kind: the theme + a WARNING
+        try:
+            choice = cls(**{f.name: data[f.name] for f in fields(cls)})
+        except (KeyError, TypeError) as e:
+            log.warning("BackgroundChoice.from_json: %r unreadable (%s) -- "
+                        "the theme's own background", data, e)
+            return ThemeBackground()
+        log.debug("BackgroundChoice.from_json: %r -> %s", data, choice)
+        return choice
+
+
+@dataclass(frozen=True)
+class ThemeBackground(BackgroundChoice, kind="theme"):
+    """The theme's own background -- its image, its video, or a module's
+    picture it names.  What a panel shows until the user picks anything."""
+
+
+@dataclass(frozen=True)
+class PictureBackground(BackgroundChoice, kind="picture"):
+    """A picture the user picked (an upload or a cloud background)."""
+    path: str
+
+
+@dataclass(frozen=True)
+class VideoBackground(BackgroundChoice, kind="video"):
+    """A video the user picked (an upload, a cut, or a cloud video)."""
+    path: str
+
+
+@dataclass(frozen=True)
+class MediaPlayerBackground(BackgroundChoice, kind="media"):
+    """The media player: a local file or a stream URL."""
+    source: ClassVar[PanelSource] = PanelSource.MEDIA
+    uri: str
+
+
+@dataclass(frozen=True)
+class ModuleBackground(BackgroundChoice, kind="module"):
+    """A module draws the background (the Visualizer's audio visual)."""
+    source: ClassVar[PanelSource] = PanelSource.MODULE
+    module: str
+
+
+def background_choice_from_fields(
+    background_path: str | None, media_player_uri: str | None,
+    module_source: str | None, theme_dir: str | None,
+) -> BackgroundChoice:
+    """The ONE choice the four old settings fields meant -- the v7 -> v8
+    migration, in ``display_source``'s own order (media, module, picture or
+    video, the theme).  A ``background_path`` inside the panel's own theme
+    folder is that theme's own video, which the old model stored as if the
+    user had picked it: it is the theme's background, not a choice.  Its
+    FOLDER is what is tested: a saved theme's ``Theme.mp4`` may be a symlink
+    to the library video (SaveTheme), which resolves outside the theme.
+
+    One case it cannot see: a saved pointer theme whose video is a library
+    ref (``web/...``) stored its resolved library path, outside the folder.
+    That migrates as a video choice of the same file -- the same picture,
+    until the user picks another theme."""
+    if media_player_uri:
+        found: BackgroundChoice = MediaPlayerBackground(media_player_uri)
+    elif module_source:
+        found = ModuleBackground(module_source)
+    elif background_path and not (
+            theme_dir and is_under(Path(background_path).parent, Path(theme_dir))):
+        found = (VideoBackground(background_path)
+                 if MEDIA.kind_of(Path(background_path)) is MediaKind.ANIMATED
+                 else PictureBackground(background_path))
+    else:
+        found = ThemeBackground()
+    log.debug("background_choice_from_fields: %s / %s / %s (theme %s) -> %s",
+              background_path, media_player_uri, module_source, theme_dir, found)
+    return found
+
+
+class InsetCorner(str, Enum):
+    """Which corner of the panel a module's boxed picture sits in."""
+    TOP_LEFT = "top-left"
+    TOP_RIGHT = "top-right"
+    BOTTOM_LEFT = "bottom-left"
+    BOTTOM_RIGHT = "bottom-right"
+
+
+class InsetSize(str, Enum):
+    """How big that box is (:data:`INSET_SHARES`)."""
+    SMALL = "small"
+    MEDIUM = "medium"
+    LARGE = "large"
+    #: The whole panel: the corner does not matter.
+    FULL = "full"
+
+
+#: Each box size's share of the panel's width and of its height -- the box
+#: keeps the panel's shape, so a module draws the same picture, smaller.
+INSET_SHARES: Mapping[InsetSize, float] = {
+    InsetSize.SMALL: 1 / 4, InsetSize.MEDIUM: 1 / 3, InsetSize.LARGE: 1 / 2,
+    InsetSize.FULL: 1.0}
+
+
+@dataclass(frozen=True)
+class InsetChoice:
+    """A module's picture in a box over the panel's theme (#328) -- the
+    theme stays: its background, mask and metrics, with the box between the
+    background and the metrics, or over the metrics when *over_metrics*
+    (#335: a module drawn on top of a playing theme -- transparent where its
+    frame is RGBA).  The panel's own, not a theme's: a theme load keeps it."""
+    module: str
+    corner: InsetCorner = InsetCorner.BOTTOM_RIGHT
+    size: InsetSize = InsetSize.MEDIUM
+    over_metrics: bool = False
 
 
 @dataclass
@@ -804,17 +1008,27 @@ class DeviceSettings:
     # User-supplied mask path that overrides the active theme's mask.
     # None = use the theme's bundled mask (or no mask if the theme has none).
     mask_path: str | None = None
-    # Cloud-background override — a video path that replaces the
-    # active theme's bundled background (00.png / Theme.mp4 / etc.).
-    # Set by LoadCloudTheme, cleared by LoadTheme (picking a local
-    # theme reverts to its own background).  Survives app restart.
-    background_path: str | None = None
+    # What the user chose to fill the panel's background -- ONE value
+    # (``BackgroundChoice``), saved as ``{"kind": ...}``.  It replaced four
+    # nullable fields (``background_path``, ``media_player_uri``,
+    # ``module_source``, kept consistent by hand) in schema 8; a theme's own
+    # video never writes it.  A cast is not a choice: it goes on top
+    # (``screencast_region``).
+    background: BackgroundChoice = ThemeBackground()
     # Active screencast region (x, y, w, h, audio) — the display source when the
-    # screencast toggle is on.  ``None`` = not screencasting.  Persisted like
-    # ``background_path`` so SaveTheme can bake it into a theme's ``screencast``
-    # ref and a reload can resume it.  Mutually exclusive with a video/image
-    # background (the toggles are).
+    # screencast toggle is on.  ``None`` = not screencasting.  Persisted so
+    # SaveTheme can bake it into a theme's ``screencast`` ref and a reload can
+    # resume it.  It goes ON TOP of ``background``, which survives it; choosing
+    # a background ends it (``Settings.set_background``).
     screencast_region: tuple[int, int, int, int, bool] | None = None
+    # A module's picture in a box over the theme (``InsetChoice``), or
+    # ``None``.  Beside ``background``, never instead of it.
+    inset: InsetChoice | None = None
+    # The module whose transparent picture is drawn ON TOP of this panel's
+    # theme (``ModuleHost.overlay``), or None.  Beside ``inset`` and
+    # ``background``: the theme keeps playing underneath, and where the
+    # overlay frame is transparent the theme shows through.
+    module_overlay: str | None = None
     # The device's screencast REGION, cast or not -- the C#'s JpX, JpY, JpW,
     # JpH, kept as the theme's DC stores them (``core.geometry.screencast_axes``
     # turns them into a screen box).  Seeded from every theme and mask DC the
@@ -824,25 +1038,6 @@ class DeviceSettings:
     # The C#'s ``myYcbk``: HIDE the on-screen region frame.  True by default,
     # as in the C# (FormCZTV.cs:316).
     screencast_hide_border: bool = True
-    # Active media-player source URI — the display source when the media-player
-    # toggle is on.  A URI: a local path OR a URL/stream (http, https, rtsp, …).
-    # ``None`` = not playing media.  Persisted like ``background_path`` so
-    # SaveTheme can bake it into a theme's ``media_player`` ref and a reload can
-    # resume it.  Mutually exclusive with the other display-source toggles.
-    media_player_uri: str | None = None
-    # The module drawing the background -- its key -- or ``None``.  A
-    # display source like the others, exclusive with them, and resumed on a
-    # reconnect through the module's background kind.  What it draws is the
-    # module's own business, in ``module_settings[<key>]``.
-    module_source: str | None = None
-    # A module drawing an OVERLAY layer on TOP of this panel's theme (its
-    # key) or ``None``.  Unlike ``module_source`` this is NOT a display
-    # source: the theme keeps playing as the background, and the module's
-    # frame is composited above the theme's background, mask and metrics in
-    # ``DisplayService.build_frame``.  Set/cleared through ``host.overlay``
-    # (``OverlayPort``); the module's own panel settings live in
-    # ``module_settings[<key>]``, as with ``module_source``.
-    module_overlay: str | None = None
     # Each module's own settings for this panel, by module key -- written
     # only through its host (``ModuleHost.save_panel_settings``).
     module_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -916,26 +1111,48 @@ class DeviceSettings:
 
     @property
     def display_source(self) -> PanelSource:
-        """Where this panel's background comes from -- the ONE reading of
-        :data:`DISPLAY_SOURCE_FIELDS`.  The snapshot every UI shows, the
-        restore and the save all ask here, so they cannot disagree."""
+        """Where this panel's background comes from: a cast, which goes on
+        top, else the one choice.  The snapshot every UI shows, the restore
+        and the save all ask here, so they cannot disagree."""
         found = (PanelSource.SCREENCAST if self.screencast_region is not None
-                 else PanelSource.MEDIA if self.media_player_uri
-                 else PanelSource.MODULE if self.module_source
-                 else PanelSource.BACKGROUND)
+                 else self.background.source)
         frame_log.debug("DeviceSettings.display_source: %s", found.value)
         return found
 
     @property
     def on_panel(self) -> tuple[object, ...]:
-        """What the panel shows: its theme, then every display source, in
-        :data:`DISPLAY_SOURCE_FIELDS` order -- what a change of the panel is
-        measured against (the slideshow's "taken" check, ``Settings``'
-        change count)."""
-        shown = (self.current_theme,
-                 *(getattr(self, name) for name in DISPLAY_SOURCE_FIELDS))
+        """What the panel shows: its theme, a cast, the choice -- what a
+        change of the panel is measured against (the slideshow's "taken"
+        check, ``Settings``' change count)."""
+        shown = (self.current_theme, self.screencast_region, self.background)
         frame_log.debug("DeviceSettings.on_panel: %s", shown)
         return shown
+
+    @property
+    def chosen_file(self) -> str | None:
+        """The picture or video the user chose, else None -- the theme's
+        own, the media player and a module are not a file override."""
+        chosen = self.background
+        found = (chosen.path if isinstance(chosen, (PictureBackground, VideoBackground))
+                 else None)
+        frame_log.debug("DeviceSettings.chosen_file: %s", found)
+        return found
+
+    @property
+    def chosen_media(self) -> str | None:
+        """The media player's source, when it is the choice."""
+        chosen = self.background
+        found = chosen.uri if isinstance(chosen, MediaPlayerBackground) else None
+        frame_log.debug("DeviceSettings.chosen_media: %s", found)
+        return found
+
+    @property
+    def chosen_module(self) -> str | None:
+        """The module drawing the background, when it is the choice."""
+        chosen = self.background
+        found = chosen.module if isinstance(chosen, ModuleBackground) else None
+        frame_log.debug("DeviceSettings.chosen_module: %s", found)
+        return found
 
 
 @dataclass
@@ -983,7 +1200,8 @@ RENDER_CACHE_MAX_BYTES = 128 * 1024 * 1024
 # =========================================================================
 
 
-OverlayElementType = Literal["text", "metric", "clock"]
+#: ``module``: a module's live picture in a rectangle the theme places (#328).
+OverlayElementType = Literal["text", "metric", "clock", "module"]
 ClockSource = Literal["time", "weekday", "date"]
 
 # The element field vocabulary is restated wherever an overlay element
@@ -992,11 +1210,32 @@ ClockSource = Literal["time", "weekday", "date"]
 # the API request bodies.  The DEFAULTS are single-sourced here so those
 # copies cannot drift: a default that differed between the Command and the
 # domain object would silently split a DC-parsed element from an API-added
-# one, with nothing to catch it.
+# one, with nothing to catch it.  The NAMES are gated the same way: every
+# copy is checked against ``OverlayElement`` by
+# ``tests/test_overlay_element_fields.py``.
 OVERLAY_DEFAULT_COLOR = "#ffffff"
 OVERLAY_DEFAULT_SIZE = 16
 OVERLAY_DEFAULT_FORMAT = "{value}"
 OVERLAY_DEFAULT_CLOCK_SOURCE: ClockSource = "time"
+
+#: A module element's ``ref``: ``<folder>/<id>``, the shape the theme store
+#: mints (``store_background_config``) -- one name, one id, nothing else.  The
+#: store also honours an ABSOLUTE path (legacy masks), so a ref from outside
+#: (the API, a shared theme's trcc.json) is held to this before it is read.
+MODULE_REF = re.compile(r"[A-Za-z0-9_-]{1,64}/[A-Za-z0-9_-]{1,128}")
+
+
+def is_module_ref(ref: str) -> bool:
+    """Whether *ref* has the one shape a module element may name."""
+    ok = MODULE_REF.fullmatch(ref) is not None
+    log.debug("is_module_ref: %r -> %s", ref, ok)
+    return ok
+
+
+#: How ``OverlayElement.from_dict`` converts a field by its declared type;
+#: a ``Literal`` (``type``, ``source``) arrives as it is.
+_FIELD_TYPES: Mapping[str, Callable[[Any], Any]] = MappingProxyType(
+    {"int": int, "str": str, "bool": bool})
 
 
 def element_family(data: Mapping[str, Any]) -> str:
@@ -1040,6 +1279,21 @@ def new_overlay_id() -> str:
     return element_id
 
 
+def element_fields(source: object) -> dict[str, Any]:
+    """Every ``OverlayElement`` field *source* carries, by name, except ``id``.
+
+    For a Command that holds an element's fields flat (``AddOverlayElement``,
+    ``UpdateOverlayElement``): its own extras (``key``, ``element_id``) are not
+    element fields and are left out, and a field it lacks (an Update has no
+    ``type``) is simply absent.  The names come from the dataclass, so a field
+    added there reaches every caller without a line changed.
+    """
+    found = {f.name: getattr(source, f.name) for f in fields(OverlayElement)
+             if f.name != "id" and hasattr(source, f.name)}
+    log.debug("element_fields: %s -> %s", type(source).__name__, sorted(found))
+    return found
+
+
 @dataclass
 class OverlayElement:
     """One user-edited overlay element.
@@ -1079,6 +1333,12 @@ class OverlayElement:
     show_unit: bool = True
     # type == "clock"
     source: ClockSource = OVERLAY_DEFAULT_CLOCK_SOURCE
+    # type == "module" -- a module's live picture (#328): ``ref`` names what
+    # it draws as a theme names a module background (``<prefix>/<id>``, its
+    # settings folder), in the rectangle at x, y of ``width`` x ``height``.
+    ref: str = ""
+    width: int = 0
+    height: int = 0
 
     def to_dict(self) -> dict:
         """Flat dict — the shape ``OverlayService.render`` consumes."""
@@ -1104,6 +1364,10 @@ class OverlayElement:
             # "%m/%d"); render honours it.  The metric default "{value}"
             # is meaningless for a clock and ignored by the renderer.
             out["format"] = self.format
+        elif self.type == "module":
+            out["ref"] = self.ref
+            out["width"] = self.width
+            out["height"] = self.height
         return out
 
     @classmethod
@@ -1116,24 +1380,22 @@ class OverlayElement:
         ``el_N`` schemes — #150/#203 click-to-highlight was fully broken).
         """
         log.debug("from_dict: data=%s", data)
+        # Only the keys the dict HAS, each as its field's type; a missing key
+        # takes the dataclass default.  Defaults spelled out here a second
+        # time were a copy of the field list (gated by
+        # ``test_overlay_element_fields``).
+        given: dict[str, Any] = {}
+        for f in fields(cls):
+            if f.name in data and f.name not in ("id", "font"):
+                convert = _FIELD_TYPES.get(str(f.type))
+                given[f.name] = convert(data[f.name]) if convert else data[f.name]
         return cls(
             id=str(data.get("id") or "") or new_overlay_id(),
-            type=data.get("type", "text"),
-            x=int(data.get("x", 0)),
-            y=int(data.get("y", 0)),
-            color=str(data.get("color", "#ffffff")),
-            size=int(data.get("size", 16)),
-            bold=bool(data.get("bold", False)),
-            italic=bool(data.get("italic", False)),
             # Every shape this family can arrive in, resolved in ONE place --
             # see :func:`element_family`.  Gated by
             # ``test_overlay_font_family.py``.
             font=element_family(data),
-            text=str(data.get("text", "")),
-            metric=str(data.get("metric", "")),
-            format=str(data.get("format", "{value}")),
-            show_unit=bool(data.get("show_unit", True)),
-            source=data.get("source", "time"),
+            **given,
         )
 
 
@@ -1174,6 +1436,10 @@ class OverlayMode(int, Enum):
     WEEKDAY = 2
     DATE = 3
     CUSTOM = 4
+    #: TRCC's own, past the C#'s last mode: a module's picture in a rectangle
+    #: of the layout (#328).  Never written to a DC -- the writer leaves
+    #: module elements out (the Windows app has nothing to draw them with).
+    MODULE = 5
 
 
 class DisplaySource(int, Enum):
@@ -1441,6 +1707,9 @@ class ModuleInfo:
     #: Who wrote it, as its ``module.json`` says -- for one installed from the
     #: index, the name TRCC reviewed (the installer refuses any other).
     author: str = ""
+    #: It may draw a panel's picture -- its background, or a box over the
+    #: theme (``SetInset``): its manifest declares ``background``.
+    draws_pictures: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1469,7 +1738,7 @@ MODULE_CAPABILITIES: dict[str, str] = {
     "events": "hears what happens in the app",
     "panels": "knows which LCD panels are attached, and their size",
     "background": "draws a panel's background (the theme's mask and metrics stay on top)",
-    "overlay": "draws on top of a panel's theme (the theme's background keeps playing underneath)",
+    "overlay": "draws a transparent picture on top of a panel's theme (the theme keeps playing underneath)",
     "settings": "keeps its own settings, for the app and for each panel",
     "themes": "lets themes save and load a background it draws",
     "sound": "hears what the computer is playing",
@@ -1477,6 +1746,7 @@ MODULE_CAPABILITIES: dict[str, str] = {
     "files": "reads its own files in TRCC's data folder, and makes PNG pictures",
     "frames": "sees the picture each LCD panel shows",
     "readings": "reads the computer's sensor readings",
+    "metrics": "adds its own readings, which a theme shows like any sensor's",
     "hardware": "reaches lighting chips: memory, the motherboard, OpenRGB",
     "password": "may ask for your password, to reach hardware the system guards",
     "network": "fetches from the internet sites its module.json names, and no others",
@@ -1537,6 +1807,30 @@ class Preferences:
 #: A module's key, which is also its folder's and its Python package's name:
 #: 2-31 lowercase letters, digits or _.
 MODULE_KEY = re.compile(r"[a-z][a-z0-9_]{1,30}")
+#: A module metric's name (``ModuleMetric``): 1-31 lowercase letters, digits
+#: or _, starting with a letter -- the middle of its sensor id.
+MODULE_METRIC_NAME = re.compile(r"[a-z][a-z0-9_]{0,30}")
+
+
+@dataclass(frozen=True, slots=True)
+class ModuleMetric:
+    """A reading a module adds (the ``metrics`` capability), as its
+    ``module.json`` declares it.  Its sensor id is ``<module>:<name>`` --
+    and ``<module>:<name>:temp`` for a °C one, because ``:temp`` is THE mark
+    of a temperature: it is what converts the value to °F and labels it,
+    exactly as for ``cpu:temp`` (``services/metrics_personalize``)."""
+    name: str
+    label: str
+    unit: str = ""
+    explanation: str = ""
+
+    def sensor_id(self, module: str) -> str:
+        """This metric's id when *module* adds it."""
+        found = f"{module}:{self.name}" + (":temp" if self.unit == "°C" else "")
+        log.debug("ModuleMetric.sensor_id: %s %s -> %s", module, self.name, found)
+        return found
+
+
 #: The author every module that ships with TRCC names -- TRCC's maintainer --
 #: and no other module may.
 MODULE_BUILT_IN_AUTHOR = "Lexonight"
@@ -1601,6 +1895,8 @@ class ModuleManifest:
     author: str = ""
     #: The USB devices it needs this user to reach (``MODULE_DEVICE``).
     devices: tuple[str, ...] = ()
+    #: The readings it adds (the ``metrics`` capability).
+    metrics: tuple[ModuleMetric, ...] = ()
 
     @property
     def asks(self) -> ModuleAsks:
@@ -1973,6 +2269,52 @@ RECENT_COLOR_DEFAULT: tuple[int, int, int] = (192, 192, 192)
 
 
 @dataclass(frozen=True, slots=True)
+class VideoProbe:
+    """What a video file is, as ONE probe reads it (``VideoTool.probe``).
+    Zero / None where the tool could not tell: no ffprobe, an unreadable file,
+    or a container that does not record it."""
+    duration_s: float | None = None
+    width: int = 0
+    height: int = 0
+    fps: float = 0.0
+    frames: int = 0
+
+    @property
+    def size(self) -> tuple[int, int] | None:
+        """``(width, height)``, None when unknown."""
+        found = (self.width, self.height) if self.width > 0 and self.height > 0 else None
+        frame_log.debug("VideoProbe.size: %s", found)
+        return found
+
+    @property
+    def duration_ms(self) -> int:
+        """The length in whole milliseconds, 0 when unknown."""
+        found = int(self.duration_s * 1000) if self.duration_s else 0
+        frame_log.debug("VideoProbe.duration_ms: %d", found)
+        return found
+
+
+@dataclass(frozen=True, slots=True)
+class VideoDecodeRequest:
+    """What to decode a video file into a playback's frames (``VideoTool.decode``).
+
+    ``size`` is the output scale: a tuple for program/cloud assets, authored
+    at the device's canvas; ``None`` for a user's upload, decoded at its
+    NATIVE size (``native``, from the probe) so the compositor's fit mode
+    scales it -- capped by ``fit_within``, the canvas, at the largest size a
+    fit mode draws.  ``duration_s`` trims it; ``rotation_degrees`` is the
+    display rotation the tool applies as it decodes.
+    """
+    path: Path
+    size: tuple[int, int] | None
+    fps: int
+    rotation_degrees: int = 0
+    duration_s: float | None = None
+    fit_within: tuple[int, int] | None = None
+    native: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class VideoExportRequest:
     """What to encode into a ``Theme.zt`` — a DTO, not a service type.
 
@@ -2102,63 +2444,6 @@ def celsius_to_fahrenheit(celsius: float) -> float:
     return celsius * 9 / 5 + 32
 
 
-def format_metric(
-    metric: str,
-    value: float,
-    time_format: int = 0,
-    date_format: int = 0,
-    temp_unit: int = 0,
-    lang: str | None = None,
-) -> str:
-    """Format a metric value for display (matches Windows TRCC).
-
-    Ported from legacy ``trcc.core.models.sensor.format_metric``.
-    Used by the legacy-style overlay editor in next/ to render
-    preview text inside each grid cell.
-    """
-    log.debug("format_metric: metric=%s value=%s", metric, value)
-    from datetime import datetime as _dt
-
-    if metric == "date":
-        return format_clock(DATE_FORMATS.get(date_format, DATE_FORMATS[0]),
-                            _dt.now())
-    if metric == "time":
-        return format_clock(TIME_FORMATS.get(time_format, TIME_FORMATS[0]),
-                            _dt.now())
-    if metric == "weekday":
-        return weekdays(lang or "en")[_dt.now().weekday()]
-    if metric == "day_of_week":
-        return weekdays(lang or "en")[int(value)]
-    if metric.startswith(("time_", "date_")):
-        return f"{int(value):02d}"
-    if "temp" in metric:
-        suffix = "°F" if temp_unit == 1 else "°C"
-        return f"{value:.0f}{suffix}"
-    if "percent" in metric or "usage" in metric or "activity" in metric:
-        return f"{value:.0f}%"
-    if "freq" in metric or "clock" in metric:
-        if value >= 1000:
-            return f"{value / 1000:.1f}GHz"
-        return f"{value:.0f}MHz"
-    if metric in ("disk_read", "disk_write"):
-        return f"{value:.1f}MB/s"
-    if metric in ("net_up", "net_down"):
-        if value >= 1024:
-            return f"{value / 1024:.1f}MB/s"
-        return f"{value:.0f}KB/s"
-    if metric in ("net_total_up", "net_total_down"):
-        if value >= 1024:
-            return f"{value / 1024:.1f}GB"
-        return f"{value:.0f}MB"
-    if metric.startswith("fan_"):
-        return f"{value:.0f}RPM"
-    if metric == "mem_available":
-        if value >= 1024:
-            return f"{value / 1024:.1f}GB"
-        return f"{value:.0f}MB"
-    return f"{value:.1f}"
-
-
 # =========================================================================
 # Legacy DC-format DTOs (used by the legacy-style overlay editor)
 # =========================================================================
@@ -2219,6 +2504,10 @@ class OverlayElementConfig:
     #: The sensor a HARDWARE cell shows, when the DC pair table cannot name it
     #: (a board probe, a voltage, one DIMM) -- the pair is then (0, 0).
     metric: str = ""
+    #: A MODULE cell's element (#328): what it draws, and its rectangle.
+    ref: str = ""
+    width: int = 0
+    height: int = 0
 
 
 #: The dashboard's FAN panel, and the slot each of its four rows fills -- the
@@ -2517,6 +2806,8 @@ class SensorInfo:
     category: str
     unit: str
     source: str
+    #: What it measures, in plain words (``SensorReading.explanation``).
+    explanation: str = ""
 
 
 def is_safe_archive_member(name: str) -> bool:

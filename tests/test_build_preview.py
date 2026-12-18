@@ -52,7 +52,7 @@ _KEY = "87ad:70db"
 def app(tmp_path: Path) -> App:
     """A connected 854x480 device — non-square, so aspect bugs show up."""
     app = App(MockPlatform([_SPEC], tmp_path), renderer=QtRenderer())
-    app.attach(_VID, _PID)
+    app.connections.attach(_VID, _PID)
     assert app.dispatch(ConnectDevice(key=_KEY)).ok
     # SUB 5 means this panel is portrait-MOUNTED, so connect seeds it to 90
     # the way the vendor app does.  These tests assert ASPECT, so the angle
@@ -240,13 +240,13 @@ def _png(tmp_path: Path, name: str, rgb: tuple[int, int, int]) -> Path:
 def _wire(app: App, monkeypatch: pytest.MonkeyPatch) -> list[bytes]:
     """Every frame the app writes from here on."""
     sent: list[bytes] = []
-    real = app.send
+    real = app.senders.send
 
     def spy(key: str, payload: Any, **kw: Any) -> bool:
         sent.append(bytes(payload))
         return real(key, payload, **kw)
 
-    monkeypatch.setattr(app, "send", spy)
+    monkeypatch.setattr(app.senders, "send", spy)
     return sent
 
 
@@ -318,7 +318,7 @@ def test_a_change_made_while_the_panel_is_lost_shows_in_the_preview(
     assert app.dispatch(RenderAndSend(key=_KEY)).ok
     device = app.devices[_KEY]
     device._transport.close()             # the cable is pulled
-    app.note_lost(_KEY)
+    app.senders.note_lost(_KEY)
     assert not device.is_connected
     assert not app.dispatch(RenderAndSend(key=_KEY)).ok, "precondition: lost"
 
@@ -369,14 +369,15 @@ def test_a_push_stops_a_video_and_keeps_the_saved_background(
     saved = str(tmp_path / "bg.mp4")
     frame = QtRenderer().encode_png(QtRenderer().create_surface(8, 8))
     app.media._playbacks[_KEY] = Playback(frames=[frame], fps=15)
-    app.settings.set_background_path(_KEY, saved)
+    from trcc.core.models import VideoBackground
+    app.settings.set_background(_KEY, VideoBackground(saved))
     sent = _wire(app, monkeypatch)
 
     assert app.dispatch(SendImage(key=_KEY, path=_png(tmp_path, "b.png", _BLUE))).ok
 
     assert len(sent) == 1
     assert app.media.playback(_KEY) is None
-    assert app.settings.for_device(_KEY).background_path == saved
+    assert app.settings.for_device(_KEY).chosen_file == saved
 
 
 # ── Every one-shot push holds, and every implicit producer respects it ───
@@ -386,7 +387,7 @@ def test_a_push_stops_a_video_and_keeps_the_saved_background(
 # but not a ``/tick`` poll or a slideshow rotation.
 
 def _colour_frame(app: App) -> bytes:
-    device = app.get(_KEY)
+    device = app.connections.get(_KEY)
     return app.display.build_solid_color_frame(
         info=device.info, color=(0, 255, 0), profile=device.profile)
 
@@ -461,6 +462,27 @@ def test_the_preview_shows_a_pushed_colour(app: App, tmp_path: Path) -> None:
     assert {px for row in r.pixels for px in row} == {_BLUE}
 
 
+def test_a_restore_wakes_a_sleeping_panel(
+    app: App, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """There is no ``wake``: ``SleepDevice`` pushes a black frame, which holds
+    the panel like any push, and ``RestoreDeviceState`` -- the API's
+    ``/display/restore-theme`` -- is what gives it back (#334).  Brightness
+    alone cannot: it brightens the held black frame."""
+    from trcc.core.commands import RestoreDeviceState
+
+    assert app.dispatch(LoadImage(key=_KEY, path=_png(tmp_path, "r.png", _RED))).ok
+    assert app.dispatch(SleepDevice(key=_KEY)).ok
+    assert app.dispatch(SetBrightness(key=_KEY, percent=90)).ok
+    assert _KEY in app.held, "brightness does not wake a sleeping panel"
+
+    assert app.dispatch(RestoreDeviceState(key=_KEY)).ok
+    sent = _wire(app, monkeypatch)
+    app.events.publish(SensorsUpdated(readings={}))
+
+    assert (_KEY in app.held, len(sent)) == (False, 1)
+
+
 def test_detach_releases_the_hold(app: App, tmp_path: Path) -> None:
     _push(app, tmp_path)
 
@@ -476,7 +498,7 @@ _LED_KEY = "0416:8001"
 @pytest.fixture
 def led_app(tmp_path: Path) -> App:
     app = App(MockPlatform([_LED], tmp_path), renderer=QtRenderer())
-    app.attach(0x0416, 0x8001)
+    app.connections.attach(0x0416, 0x8001)
     assert app.dispatch(ConnectDevice(key=_LED_KEY)).ok
     assert app.dispatch(SetLedMode(key=_LED_KEY, mode=LEDMode.RAINBOW)).ok
     return app
@@ -488,8 +510,8 @@ def test_led_colours_hold_against_the_sensor_tick_and_the_animation(
     assert led_app.dispatch(SetLedColors(
         key=_LED_KEY, colors=[(0, 0, 255)] * 4)).ok
     sent: list[Any] = []
-    real = led_app.send
-    monkeypatch.setattr(led_app, "send", lambda key, payload, **kw: (
+    real = led_app.senders.send
+    monkeypatch.setattr(led_app.senders, "send", lambda key, payload, **kw: (
         sent.append(payload), real(key, payload, **kw))[1])
 
     led_app.events.publish(SensorsUpdated(readings={}))
@@ -506,3 +528,94 @@ def test_an_led_settings_change_releases_the_hold(led_app: App) -> None:
 
     assert _LED_KEY not in led_app.held
     assert _LED_KEY in led_app.led_animation_loop.animating_keys()
+
+
+
+# ── The thumbnail IS the panel's picture -- the Dynamic Island included ───
+
+_WIDE_KEY = "87ad:70db"
+
+
+@pytest.fixture
+def wide(tmp_path: Path) -> Any:
+    """A connected 1600x720 split-mode panel (PM 64, SUB 0) and a 1600x720
+    theme the real renderer draws."""
+    from PySide6.QtGui import QColor, QImage
+
+    app = App(MockPlatform([{"type": "lcd", "vid": "87ad", "pid": "70db",
+                             "pm": 64, "sub": 0}], tmp_path), renderer=QtRenderer())
+    app.connections.discover_and_connect()
+    folder = tmp_path / "themes" / "Wide"
+    folder.mkdir(parents=True)
+    (folder / "trcc.json").write_text(
+        '{"name": "Wide", "width": 1600, "height": 720, "elements": []}',
+        encoding="utf-8")
+    img = QImage(1600, 720, QImage.Format.Format_RGB888)
+    img.fill(QColor(0, 64, 128))
+    assert img.save(str(folder / "00.png"))
+    yield app, app.themes.load(folder)
+    app.close()
+
+
+def _thumbnail_and_panel(app: App, theme: Theme, orientation: int,
+                         split_mode: int) -> tuple[bytes, bytes]:
+    """PNG of ``build_preview_surface``, and of the picture ``build_frame``
+    composed for the same state."""
+    s = app.settings.for_device(_WIDE_KEY)
+    s.orientation, s.split_mode = orientation, split_mode
+    device = app.devices[_WIDE_KEY]
+    app.display.invalidate(_WIDE_KEY)
+    app.display.build_frame(info=device.info, theme=theme, sensors={},
+                            profile=device.profile)
+    panel = app.renderer.encode_png(app.display.rendered_surface(_WIDE_KEY))
+    thumbnail = app.renderer.encode_png(app.display.build_preview_surface(
+        info=device.info, theme=theme, sensors={}, profile=device.profile))
+    return thumbnail, panel
+
+
+@pytest.mark.parametrize("split_mode", [0, 1, 2, 3])
+@pytest.mark.parametrize("orientation", [0, 90, 180, 270])
+def test_the_thumbnail_is_the_panels_own_picture(
+    wide: Any, orientation: int, split_mode: int,
+) -> None:
+    """``build_preview_surface`` -- SaveTheme's ``Theme.png``, and
+    ``BuildPreview`` before a frame was sent -- is the very picture
+    ``build_frame`` composes.  The C#'s ``Theme.png`` is the image its encoder
+    is handed (``SetUCState`` -> ``GenerateImage``, the island drawn in ->
+    ``ImageToJpg``); ours drew no island until 2026-11-05.
+
+    MUTATION CHECK: give the preview the overlay alone, and the island cases
+    fail."""
+    app, theme = wide
+    thumbnail, panel = _thumbnail_and_panel(app, theme, orientation, split_mode)
+    assert thumbnail == panel
+
+
+@pytest.mark.parametrize("split_mode", [1, 2, 3])
+def test_the_thumbnail_draws_the_island(wide: Any, split_mode: int) -> None:
+    """Not vacuous: an island style changes the thumbnail -- the equality
+    above could otherwise hold with the island missing from both."""
+    app, theme = wide
+    off, _ = _thumbnail_and_panel(app, theme, 0, 0)
+    on, _ = _thumbnail_and_panel(app, theme, 0, split_mode)
+    assert on != off
+
+
+@pytest.mark.parametrize("split_mode", [0, 1, 2, 3])
+def test_a_cast_of_the_themes_picture_looks_like_the_theme(
+    wide: Any, split_mode: int,
+) -> None:
+    """A live frame (a cast, a stream, a module's picture) is a background
+    like the theme's, and the island goes over it: the C# draws it in
+    ``GenerateImage`` whenever ``is1600x720``, whatever the picture.  Ours
+    left it off every live frame.  Cast exactly the theme's solid picture and
+    the panel must look exactly like the theme.
+
+    MUTATION CHECK: drop the island from ``build_screencast_frame``."""
+    app, theme = wide
+    _thumbnail, themed = _thumbnail_and_panel(app, theme, 0, split_mode)
+    device = app.devices[_WIDE_KEY]
+    cast = RawFrame(data=bytes([0, 64, 128]) * (1600 * 720), width=1600, height=720)
+    app.display.build_screencast_frame(info=device.info, frame=cast,
+                                       profile=device.profile)
+    assert app.renderer.encode_png(app.display.rendered_surface(_WIDE_KEY)) == themed

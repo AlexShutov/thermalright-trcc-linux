@@ -34,6 +34,7 @@ from trcc.core.events import ScreencastRegionChanged
 from trcc.core.geometry import oriented_canvas, screencast_axes
 from trcc.core.protocol import FBL_PROFILES, get_profile
 from trcc.services import _dc as Dc
+from trcc.services.send_workers import SendWorkers
 
 _KEY = "87ad:70db"
 _SPEC = {"type": "lcd", "vid": "87ad", "pid": "70db", "resolution": "854x480",
@@ -84,9 +85,8 @@ def tasks() -> list[str]:
 @pytest.fixture
 def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         tasks: list[str]) -> Iterator[App]:
-    monkeypatch.setattr(App, "add_task", lambda self, task: tasks.append(task.key))
-    app = App(MockPlatform([_SPEC], tmp_path), renderer=QtRenderer())
-    monkeypatch.setattr(app, "audio", FakeMic())
+    monkeypatch.setattr(SendWorkers, "add_task", lambda self, task: tasks.append(task.key))
+    app = App(MockPlatform([_SPEC], tmp_path), renderer=QtRenderer(), audio=FakeMic())
     assert app.dispatch(ConnectDevice(key=_KEY)).ok
     profile = app.devices[_KEY].profile
     assert profile is not None
@@ -202,10 +202,11 @@ def test_a_settings_reload_keeps_it(app: App, tmp_path: Path) -> None:
 
 
 def test_storing_the_region_leaves_the_background_alone(app: App) -> None:
-    app.settings.set_background_path(_KEY, "/x/bg.png")
+    from trcc.core.models import PictureBackground
+    app.settings.set_background(_KEY, PictureBackground("/x/bg.png"))
     app.dispatch(SetScreencastRegion(key=_KEY, x=10, y=20, w=480, h=270))
 
-    assert app.settings.for_device(_KEY).background_path == "/x/bg.png"
+    assert app.settings.for_device(_KEY).chosen_file == "/x/bg.png"
 
 
 # ── Seeding, as the C# reads Jp* from every DC it loads ──────────────

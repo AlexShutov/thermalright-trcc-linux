@@ -1,6 +1,6 @@
 # Modules
 
-A **module** is a feature you can switch on or off on the **Modules** page, in every TRCC window. A module that is off costs nothing: TRCC does not even load its code.
+A **module** is a feature you can switch on or off on the **Modules** page, in every TRCC window. A module that is off costs nothing: TRCC does not load its `app.py`, services or window pages (its commands still answer, saying it is off).
 
 > **Where this stands.** **RGB Lighting** is built into TRCC. The **Audio Visualizer** is an add-on: no TRCC package carries it, and you install it from TRCC's signed module list, as you would a module someone else wrote — see [Getting more modules](#getting-more-modules).
 
@@ -8,7 +8,7 @@ A **module** is a feature you can switch on or off on the **Modules** page, in e
 
 ## Using the Modules page
 
-Open it from the Control Center's title bar (gui) or the sidebar (qtgui). Each module is one row:
+Open it from the Control Center's title bar (gui), the HUD's Modules panel (hudgui) or the sidebar (qtgui). Each module is one row:
 
 - **Its symbol** on the left, its **name**, and one sentence on **what it does**.
 - **Guide ›** opens that module's section of this guide.
@@ -48,14 +48,26 @@ For trying a module before it is listed — your own, or one you have the source
 
 ## Audio Visualizer
 
-Draws what your computer is playing as a panel's background — TRCC Pipes, the Spike Circle, Cavalier's eleven modes, KarmaViz and MilkDrop — with the theme's mask and readings on top.
+Draws what your computer is playing as a panel's background — TRCC Pipes, the Spike Circle, LED Bars, Cavalier's eleven modes, KarmaViz and MilkDrop — with the theme's mask and readings on top.
 
 **Installing it:** open **Modules → Get modules** and choose **Install** beside Audio Visualizer; it arrives switched on. From the command line, `trcc system modules install visualizer`; from the API, `POST /system/modules/visualizer/install`. It needs TRCC 9.12.0 or newer. If a panel was playing a visual before you upgraded, TRCC kept that choice: the Modules page says which panel wants the Audio Visualizer, and the panel plays its visual again the moment it is installed.
 
-- **gui:** the audio-bars tab beside Cloud backgrounds. Click a tile and it plays on the panel you have selected; its sliders and the centre picture are below the tiles.
-- **qtgui:** *Audio visuals* in the sidebar.
-- **Command line:** `trcc display visuals` lists them; `trcc display visual <key> <name>` plays one, and `trcc display visual <key>` stops it. `visual-set`, `visual-picture`, `visual-center` and `visual-tile` do the rest.
-- **API:** `POST /devices/{key}/display/visual`, `GET /display/visuals`, and the other `/display/visual-*` routes.
+It is one page, the same in every window:
+
+- **gui:** the audio-bars tab beside Cloud backgrounds.
+- **hudgui:** **Devices** → your LCD → the **Audio visuals** tab.
+- **qtgui:** *Audio visuals* in the sidebar, under the device picker.
+
+Click a tile and it plays on the selected panel; its sliders and the centre picture are below the tiles. If the panel refuses a visual, the page says why.
+
+**Off, Background or Box.** The row above the sliders says where the visual plays, and its lit button always shows what the panel is doing, even when another window or the command line changed it:
+
+- **Off** — the visual plays nowhere: its box closes or its background ends, and the theme shows as it was.
+- **Background** — the visual fills the panel. Out of a box it moves to the whole panel; from Off it plays the panel's last visual.
+- **Box** — the visual sits in a corner over the theme, which keeps playing underneath with its mask and readings. Pick the corner and the size beside it — **Full panel** covers the whole screen — and light **Over the metrics** to draw it above the readings instead of under them.
+- **In a theme** — the overlay editor's **Module Picture** puts what the visual plays on the panel *now* in a rectangle of the theme's layout. It plays live there, under the readings. It starts out filling the panel from where you place it; move it like any element and set its width and height in the boxes beside it, and it redraws at the new size. A theme saved from here keeps it, and loading that theme plays it again. While a theme shows its module picture, the same visual's Background or Box steps aside and comes back with the next theme. The Windows app has no module pictures, so exporting to its format leaves this one out. Command line: `trcc display place-module <key>` (with `--x`, `--y`, `--width`, `--height`); API: `POST /devices/{key}/display/place-module`.
+- **Command line:** `trcc display visuals` lists them; `trcc display visual <key> <name>` plays one, and `trcc display visual <key>` stops it. `visual-set`, `visual-picture`, `visual-center` and `visual-tile` do the rest. The box: `trcc display set-inset <key> visualizer` (with `--corner`, `--size` and `--over-metrics`) and `trcc display clear-inset <key>`.
+- **API:** `POST /devices/{key}/display/visual`, `GET /display/visuals`, and the other `/display/visual-*` routes; the box is `POST` / `DELETE /devices/{key}/display/inset`.
 
 **What it needs to hear the music:** on Linux, ffmpeg with PulseAudio (or PipeWire's PulseAudio layer), or PipeWire's `pw-record`; on Windows, the `soundcard` package; on a Mac, macOS 14.2 or later and the `catap` package. A visual that cannot hear or draw on your computer says why on its tile. MilkDrop presets go in `~/.trcc/data/visuals/`.
 
@@ -97,7 +109,7 @@ PYTHONPATH=src python3.12 dev/tools/new_module.py weather --title "Weather" \
     --out ~/src/trcc-weather --author "Your Name"
 ```
 
-Set its `guide` in `module.json` to your README. `hello` is a real, working module with one of everything: the tests load it through the same catalog as every built-in and drive each part, so the skeleton cannot silently go stale.
+Set its `guide` in `module.json` to your README. `hello` is a real, working module with a root, a Command, a page, a CLI group and an API router: the tests load it through the same catalog as every built-in and drive each part, so the skeleton cannot silently go stale.
 
 ### One folder, fixed names
 
@@ -109,8 +121,9 @@ A module is a small copy of TRCC's own layout. Each part has a fixed name, and T
 | `core/` | its Commands, Results and events | always, so its Commands are known in every window and refused while it is off |
 | `app.py` | its root: the `Module` class, holding its own state | when it is switched on |
 | `services/`, `adapters/` | its own logic, and the protocols it speaks to hardware the host lets it reach | by `app.py` |
-| `ui/gui/` | exports `PAGE`: a widget that also extends `ModulePage` — the page its mode tab opens; and/or `VIEW`: a widget that also extends `ModuleView` — a whole page its sidebar button opens (built with `app=` and `bridge=`, the window's events: `bridge.frame_sent`, `bridge.forward(MyEvent, "module_event")`, `bridge.add_preview(widget)`) | while it is on |
-| `ui/qtgui/` | exports `PANEL`: a `BasePanel` with a `LABEL` — its sidebar entry | while it is on |
+| `ui/qt/` | exports `PAGE`: a widget that also extends `ModulePage` (`trcc.ui.module_page`) — its page, **one page every window shows**: the gui as a mode tab, qtgui as a sidebar entry, hudgui as a tab of a device's panel. Built as `PAGE(app=bus, look=look)`; it draws with the window's `look` (a `ModuleLook`: its tiles, its controls' style, its dimmed and status styles), never a window's own styles, so a new window shows it with nothing written for it | while it is on |
+| `ui/gui/` | exports `VIEW`: a widget that also extends `ModuleView` — a whole page its sidebar button opens (built with `app=` and `bridge=`, the window's events: `bridge.frame_sent`, `bridge.forward(MyEvent, "module_event")`, `bridge.add_preview(widget)`) | while it is on |
+| `ui/qtgui/` | exports `PANEL`: a `BasePanel` with a `LABEL` — its sidebar entry; for a page that is not under an LCD (qtgui shows a `ui/qt/` page itself) | while it is on |
 | `ui/cli/` | exports `GROUP` (the `trcc` group, `""` for the top) and `COMMANDS` (a Typer app) | always, on or off |
 | `ui/api/` | exports `ROUTERS`, the FastAPI routers it adds | always, on or off |
 
@@ -145,6 +158,7 @@ The Modules page lists a module from this file alone.
 | `network_hosts` | the internet sites it fetches from, as public hostnames (`api.open-meteo.com`) — required with the `network` capability, refused without it; never `localhost` or an IP address |
 | `author` | who wrote it, by name — shown on its tile and by `trcc system modules list`; for a module from the index it must be the name TRCC reviewed, and only TRCC's own modules say `Lexonight` |
 | `devices` | the USB devices it needs you to reach, as `lsusb` prints their ids (`0b05:19af`) — needs the `hardware` capability; see [USB devices](#usb-devices) |
+| `metrics` | the readings it adds, each `{"name", "label", "unit", "explanation"}` — `name` is lowercase letters, digits and `_`; `label` is what a picker shows; `explanation` says in plain words what it measures (a picker's tooltip) — required with the `metrics` capability, refused without it |
 
 ### When each hook runs
 
@@ -163,13 +177,14 @@ A module that raises in any hook is switched back off and its row says why — i
 
 ### Capabilities
 
-A module never gets the App itself. It gets a **host** that offers only what its `module.json` declares. Beside the events (`host.subscribe`, `host.publish`), each capability is one small port on the host — `host.panels`, `host.background`, `host.settings`, `host.themes`, `host.sound`, `host.gpu`, `host.files`, `host.frames`, `host.readings`, `host.hardware`, `host.password`, `host.network` — and reaching one its manifest does not declare is refused:
+A module never gets the App itself. It gets a **host** that offers only what its `module.json` declares. Beside the events (`host.subscribe`, `host.publish`), each capability is one small port on the host — `host.panels`, `host.background`, `host.overlay`, `host.settings`, `host.themes`, `host.sound`, `host.gpu`, `host.files`, `host.frames`, `host.readings`, `host.metrics`, `host.hardware`, `host.lights`, `host.password`, `host.network` — and reaching one its manifest does not declare is refused:
 
 | Capability | What it lets the module do |
 |---|---|
 | `events` | hears what happens in the app |
 | `panels` | knows which LCD panels are attached, and their size |
 | `background` | draws a panel's background (the theme's mask and metrics stay on top) |
+| `overlay` | draws a transparent picture on top of a panel's theme (the theme keeps playing underneath) |
 | `settings` | keeps its own settings, for the app and for each panel |
 | `themes` | lets themes save and load a background it draws |
 | `sound` | hears what the computer is playing |
@@ -177,12 +192,19 @@ A module never gets the App itself. It gets a **host** that offers only what its
 | `files` | reads its own files in TRCC's data folder, and makes PNG pictures |
 | `frames` | sees the picture each LCD panel shows |
 | `readings` | reads the computer's sensor readings |
+| `metrics` | adds its own readings, which a theme shows like any sensor's |
 | `hardware` | reaches lighting chips: memory, the motherboard, OpenRGB |
 | `password` | may ask for your password, to reach hardware the system guards |
 | `network` | fetches from the internet sites its module.json names, and no others |
 | `lights` | shows colours another program sends on a cooler's LEDs, over the cooler's own effect, while they arrive |
 
+A `background` module's picture can also go in a **box** over the theme, which the user places — a corner, a size or the full panel, under the metrics or over them; the module draws exactly as it would for the background. A frame of `width*height*4` bytes is read as RGBA, and where it is transparent the theme shows through.
+
+A theme can also place it: a **module element** in the theme's layout names what the module draws (the same `<prefix>/<id>` a theme background uses) and a rectangle. TRCC hands that to the module's background kind (`play`), and the module draws as it always does — its `host.panels.size` is the rectangle's. Nothing to add to a module for it.
+
 `host.network.fetch(url)` fetches over https from the sites in `network_hosts` only — the default port, no user name in the URL, at most 2 MB, 20 seconds — and only when the site's name resolves to an address on the public internet, never this computer or the local network. A redirect is held to the same rule, so an allowed site cannot send the module anywhere else. A module that opens sockets or imports a network library itself is not listed.
+
+`host.metrics.publish(name, value)` sets one of the readings its `module.json` declares; `None` means it has no value right now, and it is left out until one comes. A theme shows it with the ordinary metric element, by its id: `<module>:<name>` — or `<module>:<name>:temp` when its `unit` is `°C`, which is what makes it show in °F for a user who chose Fahrenheit, exactly like `cpu:temp`. Publish in °C; TRCC converts. A name the manifest does not declare is refused, and switching the module off takes every reading it added away.
 
 `host.settings.preferences()` gives the user's temperature unit (`"C"` or `"F"`) and language, read-only — the ones TRCC's own overlays use, so a picture the module draws agrees with the readings on top of it. Subscribe to `TempUnitChanged` and `LanguageChanged` (the `events` capability) to redraw when the user changes either.
 

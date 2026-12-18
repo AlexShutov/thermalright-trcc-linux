@@ -37,7 +37,7 @@ from trcc.core.commands import (
     SetMediaPlayer,
 )
 from trcc.core.events import BackgroundChanged, ErrorOccurred, Event
-from trcc.core.models import SOUND_RATE, PanelSource, RawFrame
+from trcc.core.models import SOUND_RATE, MediaPlayerBackground, PanelSource, RawFrame
 from trcc.core.ports import CaptureNotReady, GlSurface
 from trcc.modules.visualizer.adapters import pipes as pipes_module
 from trcc.modules.visualizer.adapters import projectm as projectm_module
@@ -52,7 +52,8 @@ from trcc.modules.visualizer.core.commands import (
 )
 from trcc.modules.visualizer.core.models import VISUAL_FPS, VisualSpec
 from trcc.modules.visualizer.core.ports import ranked_visuals
-from trcc.services.source_driver import task_key
+from trcc.services.send_workers import SendWorkers
+from trcc.services.source_driver import cadence_owner, task_key
 
 _E = TypeVar("_E", bound=Event)
 
@@ -137,8 +138,8 @@ def test_milkdrop_is_offered_only_where_projectm_can_draw(
     monkeypatch.setattr(projectm_module, "load_projectm", load)
     kinds = [info.kind for info in ranked_visuals(drawn.values())
              if not info.kind.startswith("cavalier-")]
-    assert kinds == (["trcc-pipes", "trcc-spikes", "karmaviz", "milkdrop"]
-                     if offered else ["trcc-pipes", "trcc-spikes", "karmaviz"])
+    own = ["trcc-pipes", "trcc-spikes", "trcc-led-bars", "karmaviz"]
+    assert kinds == ([*own, "milkdrop"] if offered else own)
     assert lib.destroyed == (1 if offered else 0)
 
 
@@ -277,7 +278,7 @@ def tasks() -> list[str]:
 def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         tasks: list[str]) -> Iterator[App]:
     monkeypatch.setattr(visualizer_app, "VisualReader", _FakeReader)
-    monkeypatch.setattr(App, "add_task", lambda self, task: tasks.append(task.key))
+    monkeypatch.setattr(SendWorkers, "add_task", lambda self, task: tasks.append(task.key))
     app = App(MockPlatform([_SPEC], tmp_path), renderer=QtRenderer())
     assert app.dispatch(ConnectDevice(key=_KEY)).ok
     show_a_theme(app, _KEY)
@@ -292,7 +293,7 @@ def _reader(app: App) -> Any:
 def _chosen(app: App) -> tuple[str | None, dict[str, Any]]:
     """The panel's background module, and the visualizer's own choice."""
     s = app.settings.for_device(_KEY)
-    return s.module_source, s.module_settings.get("visualizer", {})
+    return s.chosen_module, s.module_settings.get("visualizer", {})
 
 
 def _wire(app: App) -> list[Any]:
@@ -329,7 +330,7 @@ def test_the_gallery_lists_every_visual_and_the_preset_files(app: App) -> None:
     _preset(app)
     listed = app.dispatch(ListVisuals())
     kinds = [v.kind for v in listed.visuals]
-    assert (kinds[0], kinds[-1], len(kinds)) == ("trcc-pipes", "milkdrop", 15)
+    assert (kinds[0], kinds[-1], len(kinds)) == ("trcc-pipes", "milkdrop", 16)
     assert [a.name for a in listed.visuals[0].adjustments] == [
         "growth", "thickness", "center_size"]       # Fire is the picture's
     assert [(v.kind, v.presets) for v in listed.visuals if v.presets] == [
@@ -388,8 +389,7 @@ def test_a_visual_plays_as_the_panel_s_background(app: App, tasks: list[str]) ->
     assert (snapshot.display_source, snapshot.module_title) == (
         "module", "Audio Visualizer")
     assert tasks == [task_key(_KEY, PanelSource.MODULE)]
-    observer = app._render_observer
-    assert observer._cadence_owner(_KEY) == "module"
+    assert cadence_owner(app, _KEY) == "module"
 
 
 @pytest.mark.parametrize(("visual", "preset", "problem"), [
@@ -407,7 +407,7 @@ def test_a_visual_that_cannot_play_changes_nothing(
     result = app.dispatch(PlayVisual(key=_KEY, visual=visual, preset=preset))
     assert (result.ok, result.message) == (False, problem)
     assert _reader(app) is None
-    assert app.settings.for_device(_KEY).module_source is None
+    assert app.settings.for_device(_KEY).chosen_module is None
 
 
 def test_a_milkdrop_preset_plays_from_the_visuals_folder(app: App) -> None:
@@ -427,8 +427,8 @@ def test_a_tick_puts_the_visual_s_picture_on_the_panel(app: App) -> None:
 def test_another_source_ends_the_visual_within_a_tick(app: App) -> None:
     app.dispatch(PlayVisual(key=_KEY, visual="trcc-pipes"))
     reader = _reader(app)
-    app.settings.set_media_player_uri(_KEY, "https://example.test/a.m3u8")
-    assert app.settings.for_device(_KEY).module_source is None       # exclusive
+    app.settings.set_background(_KEY, MediaPlayerBackground("https://example.test/a.m3u8"))
+    assert app.settings.for_device(_KEY).chosen_module is None       # exclusive
     app.dispatch(CaptureSourceFrame(key=_KEY, kind=PanelSource.MODULE))
     assert reader.closed and _reader(app) is None
 
@@ -440,7 +440,7 @@ def test_a_failed_visual_ends_and_says_why(app: App) -> None:
     assert not app.dispatch(CaptureSourceFrame(key=_KEY, kind=PanelSource.MODULE)).ok
     assert [e.message for e in heard] == ["the sound stopped"]
     assert _reader(app) is None
-    assert app.settings.for_device(_KEY).module_source is None
+    assert app.settings.for_device(_KEY).chosen_module is None
 
 
 def test_starting_up_is_not_a_failure(app: App) -> None:
@@ -466,20 +466,79 @@ def test_a_restart_resumes_the_visual_with_its_settings(app: App) -> None:
     assert dict(_reader(app).spec.settings) == {"growth": 2.0}
 
 
+def test_a_visual_moves_into_a_box_and_comes_back_after_a_restart(
+        app: App, tasks: list[str]) -> None:
+    """The real Visualizer, unchanged, in a box over the theme (#328): the
+    background visual MOVES into the box, drawn at the box's size; a
+    restart, and the module switched off and on, bring it back with its
+    settings.  MUTATION CHECK: drop ``app.drawing.resume_box`` from
+    ``RestoreDeviceState``."""
+    from trcc.core.commands import SetInset, SetModuleEnabled
+    from trcc.services.source_driver import inset_task_key
+
+    app.dispatch(PlayVisual(key=_KEY, visual="trcc-pipes", settings={"growth": 2.0}))
+    moved = app.dispatch(SetInset(key=_KEY, module="visualizer"))
+    assert moved.ok, moved.message
+    box = app.media.inset(_KEY)
+    assert isinstance(box, _FakeReader)
+    assert (box.spec.width, box.spec.height) == (107, 107)        # a third of 320
+    assert dict(box.spec.settings) == {"growth": 2.0}
+    assert app.settings.for_device(_KEY).chosen_module is None    # the theme's again
+    assert _reader(app) is None and inset_task_key(_KEY) in tasks
+
+    app.media.close_inset(_KEY)                                    # what a restart leaves
+    assert app.dispatch(RestoreDeviceState(key=_KEY)).ok
+    restored = app.media.inset(_KEY)
+    assert isinstance(restored, _FakeReader)
+    assert dict(restored.spec.settings) == {"growth": 2.0}
+
+    app.modules.start_session()           # a running App's: switching on starts it
+    assert app.dispatch(SetModuleEnabled(key="visualizer", enabled=False)).ok
+    assert app.media.inset(_KEY) is None
+    assert app.dispatch(SetModuleEnabled(key="visualizer", enabled=True)).ok
+    assert isinstance(app.media.inset(_KEY), _FakeReader)
+
+
+def test_a_box_stops_under_a_live_picture_and_comes_back_after(
+        app: App, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A live picture covers the theme the box sits on, so the box's module
+    stops drawing what nothing shows -- the choice kept -- and draws again
+    when the theme's background returns.  MUTATION CHECKS: drop the
+    ``close_inset`` from ``MediaService.open_live``; drop ``resume_box``
+    from ``_theme_background_returns``."""
+    import trcc.core.toolchain as toolchain
+    from tests.test_media_stream import fake_web_streams
+    from trcc.core.commands import SetInset, StopVideo
+    from trcc.core.models import InsetChoice
+
+    monkeypatch.setattr(toolchain, "present", lambda tool: True)
+    fake_web_streams(monkeypatch)
+    app.dispatch(PlayVisual(key=_KEY, visual="trcc-pipes"))
+    assert app.dispatch(SetInset(key=_KEY, module="visualizer")).ok
+    box = app.media.inset(_KEY)
+    assert isinstance(box, _FakeReader)
+    assert app.dispatch(SetMediaPlayer(key=_KEY, uri="https://example.test/a.m3u8")).ok
+    assert app.media.inset(_KEY) is None and box.closed
+    assert app.settings.for_device(_KEY).inset == InsetChoice("visualizer")
+    app.drawing.resume_box(_KEY)                                  # a restore: still waits
+    assert app.media.inset(_KEY) is None
+    assert app.dispatch(StopVideo(key=_KEY)).ok           # the stream ends
+    assert isinstance(app.media.inset(_KEY), _FakeReader)
+
+
 def test_a_media_player_replaces_the_visual(app: App,
                                             monkeypatch: pytest.MonkeyPatch) -> None:
     """Which source wins -- not whether ffmpeg is installed (without it the web
     source is refused and the visual stays; review stage 2's sandbox has none),
     and never real ffmpeg on the network: the media tests' scripted reader."""
     import trcc.core.toolchain as toolchain
-    from tests.test_media_stream import _FakeReader
-    from trcc.services.media import MediaService
+    from tests.test_media_stream import fake_web_streams
 
     monkeypatch.setattr(toolchain, "present", lambda tool: True)
-    monkeypatch.setattr(MediaService, "stream_reader", _FakeReader)
+    fake_web_streams(monkeypatch)
     app.dispatch(PlayVisual(key=_KEY, visual="trcc-pipes"))
     app.dispatch(SetMediaPlayer(key=_KEY, uri="https://example.test/a.m3u8"))
-    assert app.settings.for_device(_KEY).module_source is None
+    assert app.settings.for_device(_KEY).chosen_module is None
 
 
 def test_the_centre_picture_is_the_user_s(app: App, tmp_path: Path) -> None:
@@ -522,7 +581,7 @@ def test_the_api_plays_lists_and_confines_the_centre_picture(
 
     stopped = client.post(f"/devices/{_KEY}/display/visual", json={"visual": ""})
     assert stopped.status_code == 200
-    assert app.settings.for_device(_KEY).module_source is None
+    assert app.settings.for_device(_KEY).chosen_module is None
 
 
 
@@ -591,7 +650,7 @@ def test_a_computer_that_cannot_hear_says_so_up_front(
 
     assert (played.ok, played.message) == (False, why)
     assert [e.message for e in heard] == [why]
-    assert app.settings.for_device(_KEY).module_source is None
+    assert app.settings.for_device(_KEY).chosen_module is None
     assert app.dispatch(VisualTile(visual="trcc-pipes", size=32)).ok
 
 
@@ -1141,6 +1200,23 @@ def test_a_saved_theme_keeps_its_visual_and_plays_it_when_picked(
     assert app.dispatch(LcdSnapshot(key=_KEY)).display_source == "module"
 
 
+
+def test_a_cast_over_the_visual_saves_an_ordinary_theme(
+        app: App, tmp_path: Path) -> None:
+    """A cast goes ON TOP of the visual, and the save keeps the cast: the
+    theme it writes carries no visual, so it is NOT the module's -- it was
+    filed in the visualizer's folder, listed only while that module is on
+    (work list 25, #5).  MUTATION CHECK: file it by the choice alone."""
+    assert app.dispatch(LoadTheme(key=_KEY, path=_theme(tmp_path, "Start"))).ok
+    app.dispatch(PlayVisual(key=_KEY, visual="trcc-pipes"))
+    app.settings.set_screencast_region(_KEY, (0, 0, 320, 320, False))   # a cast on top
+    saved = app.dispatch(SaveTheme(key=_KEY, name="Cast"))
+    assert saved.ok, saved.message
+    manifest = json.loads((Path(saved.theme_path) / "trcc.json").read_text())
+    assert Path(saved.theme_path).parent == app.platform.paths().user_theme_dir(320, 320)
+    assert "screencast" in manifest
+    assert not str(manifest.get("background", "")).startswith("visual_background")
+
 def test_picking_a_theme_ends_the_visual_and_a_restart_keeps_it_ended(
         app: App, tmp_path: Path) -> None:
     """The panel shows what was picked last.  MUTATION CHECK: drop the
@@ -1149,7 +1225,7 @@ def test_picking_a_theme_ends_the_visual_and_a_restart_keeps_it_ended(
     app.dispatch(PlayVisual(key=_KEY, visual="trcc-pipes"))
     changes.clear()
     app.dispatch(LoadTheme(key=_KEY, path=_theme(tmp_path, "Plain")))
-    assert app.settings.for_device(_KEY).module_source is None
+    assert app.settings.for_device(_KEY).chosen_module is None
     assert _KEY in [e.key for e in changes]                 # every UI hears
     app.media.close_live(_KEY, PanelSource.MODULE)                            # what a restart leaves
     assert app.dispatch(RestoreDeviceState(key=_KEY)).ok
@@ -1190,7 +1266,7 @@ def test_an_unplayable_visual_theme_does_not_keep_the_last_visual(
     changes.clear()
     folder = _visual_theme(app, tmp_path, {"visual": "no-such-visual"})
     assert app.dispatch(LoadTheme(key=_KEY, path=folder)).ok
-    assert app.settings.for_device(_KEY).module_source is None
+    assert app.settings.for_device(_KEY).chosen_module is None
     assert app.dispatch(LcdSnapshot(key=_KEY)).display_source != "module"
     assert _KEY in [e.key for e in changes]                 # every UI hears
     app.media.close_live(_KEY, PanelSource.MODULE)                            # what a restart leaves
@@ -1215,3 +1291,106 @@ def test_a_visual_background_is_read_or_refused(
     read = visualizer_app._choice(found[2], _KEY) if found is not None else None
     assert (read, app.themes.background_path(theme)) == (
         expected, None)                                     # drawn, never a file
+
+
+# ── The previews are pictures: shipped, never drawn per gallery open ─────
+
+
+def test_every_built_in_visual_and_shipped_preset_has_its_preview(tmp_path: Path) -> None:
+    """The gallery tile and a visual theme's own ``00.png`` come from the
+    shipped preview -- every built-in visual's, and every preset that ships
+    (KarmaViz's; ``PRESETS_SHIP``).  One added without a preview would be
+    drawn on the user's machine again: run dev/tools/gen_visual_previews.py."""
+    wanted = [(key, "") for key in VISUALS if not VISUALS[key].INFO.uses_presets]
+    wanted += [(key, preset) for key in VISUALS if VISUALS[key].PRESETS_SHIP
+               for preset in VISUALS[key].presets(tmp_path)]
+    missing = [f"{key} {preset}".strip() for key, preset in wanted
+               if not visualizer_app.preview_file(key, preset).is_file()]
+    assert len(wanted) > 13 and missing == [], (
+        f"no preview for {missing}: run dev/tools/gen_visual_previews.py")
+
+
+def test_a_gallery_tile_draws_nothing(
+        app: App, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It was drawn on every gallery open -- 25 ms a visual (2026-11-05) for
+    a preview picture.  MUTATION CHECK: draw it again."""
+    from PySide6.QtGui import QImage
+
+    def drawn(*_: Any) -> Any:
+        raise AssertionError("a built-in visual's tile was drawn")
+    monkeypatch.setattr(visualizer_app, "snapshot", drawn)
+    for visual, preset in (("trcc-pipes", ""), ("karmaviz", "stormy_monday.json")):
+        tile = app.dispatch(VisualTile(visual=visual, preset=preset, size=120))
+        assert tile.ok, tile.message
+        picture = QImage.fromData(tile.image)
+        assert (picture.width(), picture.height()) == (120, 120)
+
+
+def test_a_preview_covers_the_panel_without_stretching(app: App) -> None:
+    """``fit_png``: scaled to FILL, centred, the overflow cut -- a square
+    preview on a 1600x720 panel is neither squashed nor letterboxed.  A 2x1
+    picture, red | blue, covering 4x4: the left half red, the right blue."""
+    from PySide6.QtGui import QColor, QImage
+
+    two = QImage(2, 1, QImage.Format.Format_RGB32)
+    two.setPixelColor(0, 0, QColor(255, 0, 0))
+    two.setPixelColor(1, 0, QColor(0, 0, 255))
+    fitted = QImage.fromData(app.module_services.resources.fit_png(app.renderer.encode_png(two), (4, 4)))
+    assert (fitted.width(), fitted.height()) == (4, 4)
+    left, right = fitted.pixelColor(0, 2), fitted.pixelColor(3, 2)
+    assert (left.red() > 200 and left.blue() < 60, right.blue() > 200 and right.red() < 60) == (True, True)
+    # No bar: the top row is the picture too -- letterboxed, it is black.
+    assert fitted.pixelColor(0, 0).red() > 200
+
+
+def test_a_saved_visual_theme_has_its_picture_and_exports_it(
+        app: App, tmp_path: Path) -> None:
+    """The theme keeps the visual's preview as its own ``00.png``: an export
+    carries it and a TRCC without the module shows it.  Both had no
+    background at all (work list 25, #8)."""
+    import zipfile
+
+    from PySide6.QtGui import QImage
+
+    from trcc.core.commands import ExportTheme
+
+    assert app.dispatch(LoadTheme(key=_KEY, path=_theme(tmp_path, "Start"))).ok
+    app.dispatch(PlayVisual(key=_KEY, visual="trcc-pipes"))
+    saved = app.dispatch(SaveTheme(key=_KEY, name="Viz"))
+    still = Path(saved.theme_path) / "00.png"
+    picture = QImage(str(still))
+    assert (picture.width(), picture.height()) == (320, 320)
+    assert app.themes.background_path(app.themes.load(Path(saved.theme_path))) == still
+
+    archive = tmp_path / "viz.zip"
+    assert app.dispatch(ExportTheme(key=_KEY, theme_name="Viz", archive_path=archive)).ok
+    with zipfile.ZipFile(archive) as z:
+        assert z.read("00.png") == still.read_bytes()
+
+
+def test_a_preset_picture_is_drawn_once_and_again_when_it_changes(
+        app: App, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A preset is the user's own file, so its picture is drawn here -- once,
+    and kept; editing the preset draws it again."""
+    from typing import cast
+
+    from trcc.core.models import RawFrame
+
+    module = cast(visualizer_app.VisualizerModule, app.modules.root("visualizer"))
+    preset = tmp_path / "a.milk"
+    preset.write_text("one", encoding="utf-8")
+    draws: list[str] = []
+
+    def drawn(spec: Any, engine: Any) -> RawFrame:
+        draws.append(spec.kind)
+        return RawFrame(data=bytes(3 * 16 * 16), width=16, height=16)
+    monkeypatch.setattr(visualizer_app, "snapshot", drawn)
+    monkeypatch.setattr(module, "resolve",
+                        lambda kind, name: (None, preset, ""))
+    first, _ = module.picture_png("milkdrop", "a.milk", (16, 16))
+    again, _ = module.picture_png("milkdrop", "a.milk", (16, 16))
+    assert (len(draws), first == again) == (1, True)
+    import os
+    os.utime(preset, ns=(preset.stat().st_atime_ns, preset.stat().st_mtime_ns + 10**9))
+    module.picture_png("milkdrop", "a.milk", (16, 16))
+    assert len(draws) == 2

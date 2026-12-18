@@ -98,24 +98,11 @@ KNOWN_FIELD_ASYMMETRY: dict[tuple[str, str], tuple[frozenset[str], str]] = {
     ("BuildPreview", "gui"): (frozenset({"sample_cols"}), (
         "unclassified: measured 2026-09-22, not traced"
     )),
-    ("BuildPreview", "qtgui"): (frozenset({"sample_cols"}), (
-        "unclassified: measured 2026-09-22, not traced"
-    )),
     ("EnableAutostart", "gui"): (frozenset({"target"}), (
         "unclassified: measured 2026-09-22, not traced"
     )),
     ("GetPaths", "api"): (frozenset({"resolution"}), (
         "unclassified: measured 2026-09-22, not traced"
-    )),
-    ("PlayVisual", "gui"): (frozenset({"settings"}), (
-        "scoped: a gallery click starts the visual at its default sliders "
-        "-- one click, as the user asked (2026-10-12) -- and the window's "
-        "sliders then move it live with SetVisualSettings"
-    )),
-    ("PlayVisual", "qtgui"): (frozenset({"settings"}), (
-        "scoped: a gallery click starts the visual at its default sliders "
-        "-- one click, as the user asked (2026-10-12) -- and the window's "
-        "sliders then move it live with SetVisualSettings"
     )),
     ("ImportTheme", "gui"): (frozenset({"name"}), (
         "scoped: the C# import has no name field -- the theme is named after "
@@ -252,13 +239,14 @@ def test_every_record_is_tagged(pair: tuple[str, str]) -> None:
 #: defect in the Command underneath: re-issuing a live session with
 #: ``audio=False`` persisted the flag and never released the microphone, so
 #: the bars kept drawing after every face turned them off.  See
-#: ``_sync_audio`` in ``core/commands/device.py``.
+#: ``_sync_audio`` in ``core/commands/cast.py``.
 #: 19 -> 18 on 2026-09-29: ``EnsureDaemon`` was DELETED (V5c: every dispatch finds or starts
 #: the App now), not traced — its ('EnsureDaemon', 'api') record went with it.
 #: 18 → 17 on 2026-10-02: the gui stopped dispatching ImportTheme.  It
 #: dispatches it again since 94c16024 (2026-10-05, UCThemeLocal's export/import
 #: pair), and its record came back CLASSIFIED ("scoped:", above) -- so 17 stands.
-UNCLASSIFIED = 16   # RunUpgrade.gui left 2026-10-09: the dry_run field itself is gone
+UNCLASSIFIED = 15   # BuildPreview.qtgui left 2026-11-05: qtgui no longer dispatches it -- the preview moved to shared ui/qt_preview.py (hudgui)
+# (RunUpgrade.gui left 2026-10-09: the dry_run field itself is gone)
 
 
 def test_the_unclassified_backlog_does_not_grow() -> None:
